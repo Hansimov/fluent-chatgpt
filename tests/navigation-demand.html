@@ -1,0 +1,145 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>On-demand history regression</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' 'unsafe-inline' data: blob:; connect-src 'none'">
+<script>
+  const room = n => '11111111-1111-1111-1111-' + String(n).padStart(12, '0');
+  history.replaceState({}, '', '/c/' + room(1));
+  window.__CGPT_TOC_TEST_MODE__ = true;
+  window.unsafeWindow = window;
+  window.GM_addStyle = () => {};
+  window.GM_xmlhttpRequest = () => { throw new Error('External requests disabled in fixture'); };
+  const sessions = [];
+  const requests = [];
+  window.fetch = async (url, init = {}) => {
+    const path = new URL(url, location.origin).pathname;
+    if (path === '/api/auth/session') {
+      return new Promise((resolve, reject) => sessions.push({
+        signal: init.signal,
+        finish: name => resolve(Response.json({ accessToken: name, account: { id: name } })),
+        fail: () => reject(new DOMException('Synthetic abort', 'AbortError')),
+      }));
+    }
+    if (path.startsWith('/backend-api/conversation/')) {
+      init.signal?.throwIfAborted();
+      const headers = new Headers(init.headers);
+      // Resolve explicitly, even if aborted, to exercise stale-response guards.
+      return new Promise(resolve => requests.push({
+        room: path.split('/').pop(), signal: init.signal,
+        usesCurrentSession: headers.get('Authorization') === 'Bearer current' && headers.get('ChatGPT-Account-Id') === 'current',
+        finish: data => resolve(Response.json(data)),
+      }));
+    }
+    return new Response(null, { status: 404 });
+  };
+</script>
+<body><main></main><pre id="result">pending</pre>
+<script>
+  function mount(n) {
+    // The page mounts only the final turn. Earlier questions and images live exclusively in the mock API.
+    const main = document.querySelector('main');
+    main.innerHTML = '<div data-message-author-role="user" data-message-id="u1">Current ' + n + '</div>' +
+      '<div data-message-author-role="assistant" data-message-id="a1"><div data-chatgpt-selection-conversation-id="' +
+      room(n) + '"><div class="markdown"><h2>Answer ' + n + '</h2></div></div></div>';
+  }
+  mount(1);
+</script>
+<script src="/fluent-chatgpt.user.js"></script>
+<script>
+  const snapshot = n => {
+    const generated = { content_type: 'image_asset_pointer', asset_pointer: 'sediment://file_ondemand_' + n,
+      width: 64, height: 64, metadata: { image_gen: {}, image_title: 'Landscape ' + n } };
+    const messages = [
+      ['u0', 'user', ['Earlier ' + n]], ['a0', 'assistant', [generated]],
+      ['u1', 'user', ['Current ' + n]], ['a1', 'assistant', ['Answer ' + n]],
+    ];
+    return { current_node: 'a1', mapping: Object.fromEntries(messages.map(([id, role, parts], index) => [
+      id, { parent: index ? messages[index - 1][0] : null,
+        message: { id, author: { role }, content: { content_type: id === 'a0' ? 'multimodal_text' : 'text', parts } } },
+    ])) };
+  };
+  const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+  async function until(predicate, name) {
+    const untilTime = performance.now() + 2500;
+    while (!predicate() && performance.now() < untilTime) await pause(20);
+    if (!predicate()) throw new Error(name);
+  }
+  document.addEventListener('DOMContentLoaded', async () => {
+    const checks = [];
+    const check = (name, pass) => checks.push({ name, pass: Boolean(pass) });
+    const controller = window.__cgptAnswerTocController;
+    const tab = view => controller.shadow.getElementById('view-' + view);
+    const navigate = async n => {
+      history.pushState({}, '', '/c/' + room(n));
+      mount(n);
+      await until(() => !controller.routeTransitioning &&
+        controller.conversationItems.some(item => item.fullLabel === 'Current ' + n), 'new turn should be visible');
+    };
+    try {
+      // Allow startup, scheduled gallery work, navigation polling and a full health tick.
+      await pause(1350);
+      check('cold text conversation sends no session or detail request', sessions.length === 0 && requests.length === 0);
+      await navigate(2);
+      await navigate(3);
+      await pause(450);
+      check('opening two other conversations sends no background history request', sessions.length === 0 && requests.length === 0);
+      check('images tab is discoverable before loading metadata', !tab('images').hidden);
+
+      // Switch away twice while the session network step is still pending. One cancelled
+      // promise rejects late; the other returns an obsolete synthetic account after the new one.
+      tab('images').click();
+      await until(() => sessions.length === 1, 'image tab should start a session lookup');
+      tab('headings').click();
+      await navigate(6);
+      tab('export').click();
+      await until(() => sessions.length === 2, 'new route should start its own session lookup');
+      tab('headings').click();
+      await navigate(3);
+      check('leaving before authentication completes aborts both former lookups',
+        sessions[0].signal?.aborted && sessions[1].signal?.aborted && requests.length === 0);
+      tab('images').click();
+      tab('images').click();
+      tab('conversation').click();
+      tab('export').click();
+      await until(() => sessions.length === 3, 'current actions should share a fresh lookup');
+      sessions[0].fail();
+      await pause(0);
+      sessions[2].finish('current');
+      await until(() => requests.length > 0, 'expected an explicit history request');
+      sessions[1].finish('obsolete');
+      await pause(0);
+      const detail = requests[0];
+      check('overlapping explicit actions share the same full-history request',
+        requests.length === 1 && sessions.length === 3 && detail.room === room(3) && detail.usesCurrentSession);
+      detail.finish(snapshot(3));
+      await until(() => controller.conversationItems.some(item => item.fullLabel === 'Earlier 3') &&
+        controller.generatedImages.some(image => image.fileId === 'file_ondemand_3'), 'API-only question and image should appear');
+      tab('images').click();
+      check('API-only image is available via the visible gallery', !tab('images').hidden && controller.generatedImageCards.length === 1);
+      tab('conversation').click();
+      check('historical question is available through the question panel',
+        controller.conversationNav.textContent.includes('Earlier 3') && requests.length === 1);
+
+      tab('headings').click();
+      await navigate(4);
+      tab('conversation').click();
+      await until(() => requests.length === 2, 'question tab should fetch the new conversation');
+      const stale = requests[1];
+      check('late obsolete authentication cannot replace the accepted session',
+        stale.usesCurrentSession && sessions.length === 3);
+      tab('headings').click();
+      await navigate(5);
+      check('changing routes aborts outstanding history fetch', stale.room === room(4) && stale.signal?.aborted);
+      stale.finish(snapshot(4));
+      await pause(160);
+      check('a late response cannot populate the next conversation', !controller.generatedImages.length &&
+        !controller.conversationItems.some(item => item.fullLabel === 'Earlier 4') && requests.length === 2);
+      tab('export').click();
+      await until(() => requests.length === 3, 'export tab should fetch current history');
+      check('export requests the current route only', requests[2].room === room(5));
+      requests[2].finish(snapshot(5));
+      await until(() => controller.conversationItems.some(item => item.fullLabel === 'Earlier 5'), 'export should see the new history');
+    } catch (error) { checks.push({ name: 'unexpected exception', pass: false, details: String(error) }); }
+    document.documentElement.dataset.testsPassed = String(checks.every(item => item.pass));
+    document.documentElement.dataset.testCount = String(checks.length);
+    document.getElementById('result').textContent = JSON.stringify({ checks });
+  });
+</script></html>

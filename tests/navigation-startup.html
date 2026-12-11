@@ -78,6 +78,36 @@
       await pause(80);
       check('hydration-removed host is restored without duplicate listeners', c.host === host && host.isConnected && document.querySelectorAll('#cgpt-answer-toc-host').length === 1);
 
+      // Each edit delivers a separate MutationObserver batch, as streaming chunks do.
+      const syncRoles = c.syncConversationMessageRoles;
+      let roleScans = 0;
+      c.syncConversationMessageRoles = function (...args) { roleScans++; return syncRoles.apply(this, args); };
+      c.bindMainObserver();
+      const paragraph = fixture.querySelector('p');
+      for (let i = 0; i < 36; i++) {
+        if (i % 2) paragraph.textContent = `增量 ${i}`;
+        else paragraph.firstChild.data = `增量 ${i}`;
+        await Promise.resolve();
+      }
+      check('steady root and 36 streamed body edits require no full role scan', roleScans === 0, String(roleScans));
+      c.syncConversationMessageRoles = syncRoles;
+
+      const legacyTurn = document.createElement('div');
+      legacyTurn.innerHTML = '<span class="sr-only">You said:</span><p>Test</p>';
+      fixture.querySelector('main').appendChild(legacyTurn);
+      await Promise.resolve();
+      check('nested role marker classifies an added turn', legacyTurn.dataset.cgptMessageRole === 'user');
+      legacyTurn.firstElementChild.firstChild.data = 'ChatGPT said:';
+      await Promise.resolve();
+      check('editing role marker text reclassifies a reused turn', legacyTurn.dataset.cgptMessageRole === 'assistant');
+      legacyTurn.firstElementChild.remove();
+      await Promise.resolve();
+      check('removing a nested role marker clears the inferred role', !legacyTurn.hasAttribute('data-cgpt-message-role'));
+      legacyTurn.setAttribute('data-content-search-unit-key', 'test:user');
+      await Promise.resolve();
+      check('changing the role attribute reclassifies the turn', legacyTurn.dataset.cgptMessageRole === 'user');
+      legacyTurn.remove();
+
       // Continuous changes arrive faster than either old trailing-edge debounce.
       const user = fixture.querySelector('[data-chatgpt-search-unit-key$=":user"]');
       const heading = fixture.querySelector('h2');

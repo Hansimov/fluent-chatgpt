@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT 长对话性能优化、导航、搜索与归档
 // @namespace    local.chatgpt
-// @version      4.8.2
+// @version      4.8.3
 // @description  优化长对话渲染，提供 SPA 导航、生成图像画廊与按序原图 ZIP、全文搜索、安全全量加载，以及原始附件与 Artifacts 离线归档
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -15,7 +15,7 @@
 (() => {
     'use strict';
 
-    const SCRIPT_VERSION = '4.8.2';
+    const SCRIPT_VERSION = '4.8.3';
 
     const CONFIG = Object.freeze({
         // 单条回答本身非常长时再开启。默认关闭，兼容性更稳。
@@ -280,6 +280,8 @@
     const TRANSCRIPT_SELECTOR = '[class*="transcriptContent-"]';
     const TURN_SELECTOR = ':is([data-testid^="conversation-turn-"], [data-cgpt-turn])';
     const NATIVE_MESSAGE_SELECTOR = ':is([data-message-author-role="user"], [data-message-author-role="assistant"], [data-chatgpt-search-unit-key$=":user"], [data-chatgpt-search-unit-key$=":assistant"])';
+    const ROLE_MARKER_SELECTOR = '.sr-only, [data-conversation-role]';
+    const ROLE_STRUCTURE_SELECTOR = `${TRANSCRIPT_SELECTOR}, ${NATIVE_MESSAGE_SELECTOR}, [data-content-search-unit-key], [data-cgpt-turn], ${ROLE_MARKER_SELECTOR}`;
     const ASSISTANT_SELECTOR = ':is([data-message-author-role="assistant"], [data-chatgpt-search-unit-key$=":assistant"], [data-cgpt-message-role="assistant"])';
     const USER_SELECTOR = ':is([data-message-author-role="user"], [data-chatgpt-search-unit-key$=":user"], [data-cgpt-message-role="user"])';
     const ANSWER_CONTENT_SELECTOR = '.markdown, [data-message-content], .prose, [data-markdown-text-style="assistant-message"]';
@@ -736,6 +738,8 @@
             this.conversationAssetProgress = { completed: 0, total: 0, failed: 0 };
             this.sessionAccessToken = '';
             this.sessionAccessTokenPromise = null;
+            this.sessionAccessTokenSignal = null;
+            this.navigationSnapshotController = new AbortController();
             this.conversationApiSnapshot = null;
             this.conversationApiSnapshotPromise = null;
             this.conversationApiSnapshotId = '';
@@ -902,7 +906,7 @@
             this.bindMainObserver();
             this.syncOfficialConversationNav();
             this.rebuildConversationToc();
-            this.scheduleGeneratedImageRefresh(0, true);
+            this.scheduleGeneratedImageRefresh(0);
             this.stableConversationDomSignature = this.getConversationDomSignature();
             this.updateInlineEndOffset();
             this.syncVisibility();
@@ -3327,6 +3331,7 @@
             }
 
             const shouldFocusSearch = Boolean(options.focusSearch && nextView === 'search');
+            this.requestFullNavigationIfNeeded(nextView);
             if (nextView === this.activeView) {
                 this.applyActiveView();
                 if (nextView === 'search') this.scheduleQuickSearch(0);
@@ -3412,11 +3417,19 @@
             if (this.viewHeadingsCount) {
                 this.viewHeadingsCount.textContent = String(headingCount);
             }
+            const unloadedHistory = this.hasUnloadedConversationSnapshot();
+            const uncheckedImages = imageCount === 0 && this.config.enableGeneratedImageGallery && unloadedHistory;
+            if (this.imageGalleryEmptyState && imageCount === 0) {
+                const status = uncheckedImages
+                    ? (this.conversationApiSnapshotPromise ? '正在检查完整会话中的图片…' : '当前页面未发现生成图片。点击“图片”可检查完整会话。')
+                    : '暂未找到生成图片';
+                if (this.imageGalleryEmptyState.textContent !== status) this.imageGalleryEmptyState.textContent = status;
+            }
             if (this.viewImagesCount) {
-                this.viewImagesCount.textContent = String(imageCount);
+                this.viewImagesCount.textContent = uncheckedImages ? '…' : String(imageCount);
             }
             if (this.viewImagesButton) {
-                this.viewImagesButton.hidden = imageCount === 0;
+                this.viewImagesButton.hidden = imageCount === 0 && !uncheckedImages;
             }
             if (this.viewSearchCount) {
                 this.viewSearchCount.textContent = searchCountLabel;
@@ -3433,7 +3446,9 @@
                 [this.viewExportButton, this.viewExportCount, '导出'],
             ]) {
                 if (!button || !count) continue;
-                const hint = `${label}（${count.textContent}）`;
+                let hint = `${label}（${count.textContent}）`;
+                if (button === this.viewImagesButton && uncheckedImages) hint = '图片（点击查看完整会话中的图片）';
+                if (button === this.viewConversationButton && unloadedHistory) hint += '，点击补齐历史问答';
                 button.title = hint;
                 button.setAttribute('aria-label', hint);
                 count.title = count.textContent;
@@ -3803,6 +3818,9 @@
             this.cancelHoverExpand();
             this.cancelHoverCollapse();
             if (nextCollapsed) this.closeGeneratedImageLightbox();
+            if (!nextCollapsed && (source === 'click' || source === 'keyboard')) {
+                this.requestFullNavigationIfNeeded(this.activeView);
+            }
 
             if (!nextCollapsed && source === 'hover') {
                 this.transientHoverOpen = true;
@@ -4672,7 +4690,7 @@
             this.bindMainObserver();
             this.syncOfficialConversationNav();
             this.rebuildConversationToc();
-            this.scheduleGeneratedImageRefresh(30, true);
+            this.scheduleGeneratedImageRefresh(30);
             this.updateInlineEndOffset();
             this.requestFrame(true);
             this.scheduleBottomPin('route-ready');
@@ -4711,6 +4729,8 @@
             this.conversationExportDomCaptureInProgress = false;
             this.deferredExportNavigation = null;
             this.selectedConversationIndices.clear();
+            this.navigationSnapshotController.abort();
+            this.navigationSnapshotController = new AbortController();
             this.conversationApiSnapshot = null;
             this.conversationApiSnapshotPromise = null;
             this.conversationApiSnapshotId = '';
@@ -4782,7 +4802,7 @@
             }
             let changed = false;
             for (const turn of candidates) {
-                const marker = [...turn.children].find((child) => child.matches('.sr-only, [data-conversation-role]'));
+                const marker = [...turn.children].find((child) => child.matches(ROLE_MARKER_SELECTOR));
                 const label = this.normalizeText(marker?.textContent || '');
                 const semanticRole = /:(user|assistant)$/.exec(
                     turn.getAttribute('data-chatgpt-search-unit-key') || turn.getAttribute('data-content-search-unit-key') || '',
@@ -4825,10 +4845,10 @@
                 return;
             }
 
-            this.syncConversationMessageRoles(main);
             if (main === this.mainElement && this.mainObserver) return;
 
             this.mainObserver?.disconnect();
+            this.syncConversationMessageRoles(main);
             this.mainElement = main;
             this.mainObserver = new MutationObserver(this.onMainMutations);
             this.mainObserver.observe(main, {
@@ -4844,7 +4864,7 @@
             });
             this.markSearchIndexDirty(false);
             this.scheduleConversationRebuild(60);
-            this.scheduleGeneratedImageRefresh(100, true);
+            this.scheduleGeneratedImageRefresh(100);
             this.requestFrame(true);
         }
 
@@ -4856,7 +4876,18 @@
 
         onMainMutations(records) {
             this.mainMutationSerial += Math.max(1, records.length);
-            const structureChanged = this.syncConversationMessageRoles(this.mainElement);
+            // 正文流式更新频繁；只有消息身份、读屏角色或包含它们的子树变化时才重算角色。
+            const rolesMayHaveChanged = records.some((record) => {
+                if (record.type === 'attributes') {
+                    return ['data-message-author-role', 'data-chatgpt-search-unit-key',
+                        'data-content-search-unit-key', 'data-conversation-role'].includes(record.attributeName);
+                }
+                const target = record.target instanceof Element ? record.target : record.target.parentElement;
+                if (target?.closest(ROLE_MARKER_SELECTOR)) return true;
+                return record.type === 'childList' && [...record.addedNodes, ...record.removedNodes]
+                    .some((node) => this.nodeMatchesOrContains(node, ROLE_STRUCTURE_SELECTOR));
+            });
+            const structureChanged = rolesMayHaveChanged && this.syncConversationMessageRoles(this.mainElement);
 
             if (this.checkForRouteChange()) return;
             if (this.routeTransitioning) {
@@ -4929,7 +4960,7 @@
             if (searchContentChanged) this.markSearchIndexDirty(true);
             if (conversationChanged) this.scheduleConversationRebuild();
             if (assistantAdded) this.requestFrame(true);
-            if (imageContentChanged) this.scheduleGeneratedImageRefresh(180, false);
+            if (imageContentChanged) this.scheduleGeneratedImageRefresh(180);
         }
 
         requestFrame(forceAnswerDetection) {
@@ -7992,8 +8023,9 @@
 
         async getSessionAccessToken(signal) {
             if (this.sessionAccessToken) return this.sessionAccessToken;
-            if (!this.sessionAccessTokenPromise) {
-                this.sessionAccessTokenPromise = (async () => {
+            if (!this.sessionAccessTokenPromise || this.sessionAccessTokenSignal?.aborted) {
+                this.sessionAccessTokenSignal = signal;
+                const task = (async () => {
                     const response = await fetch('/api/auth/session', {
                         credentials: 'include',
                         cache: 'no-store',
@@ -8002,6 +8034,7 @@
                     });
                     if (!response.ok) throw new Error(`会话令牌请求失败：HTTP ${response.status}`);
                     const data = await response.json();
+                    if (signal?.aborted) return '';
                     const token = String(data?.accessToken || '');
                     const accountId = String(
                         data?.account?.id || data?.active_account?.id || data?.activeAccount?.id ||
@@ -8011,8 +8044,12 @@
                     if (accountId) this.apiAccountId = accountId;
                     return token;
                 })().finally(() => {
-                    this.sessionAccessTokenPromise = null;
+                    if (this.sessionAccessTokenPromise === task) {
+                        this.sessionAccessTokenPromise = null;
+                        this.sessionAccessTokenSignal = null;
+                    }
                 });
+                this.sessionAccessTokenPromise = task;
             }
             try {
                 return await this.sessionAccessTokenPromise;
@@ -8023,6 +8060,7 @@
 
         async fetchChatGptApiJson(path, signal) {
             const token = await this.getSessionAccessToken(signal);
+            signal?.throwIfAborted();
             const headers = {
                 Accept: 'application/json',
                 'Oai-Device-Id': this.getApiDeviceId(),
@@ -8048,7 +8086,24 @@
             }
         }
 
-        async getConversationApiSnapshot(signal, force = false) {
+        hasUnloadedConversationSnapshot() {
+            const id = this.getCurrentConversationId();
+            return Boolean(this.config.conversationExportUseConversationApiAssets !== false && id &&
+                !(this.conversationApiSnapshotId === id && this.conversationApiSnapshot));
+        }
+
+        requestFullNavigationIfNeeded(view) {
+            if (!['conversation', 'images', 'export'].includes(view) ||
+                !this.hasUnloadedConversationSnapshot() || this.conversationApiSnapshotPromise) return;
+            this.getConversationApiSnapshot().catch((error) => {
+                if (error?.name !== 'AbortError') {
+                    console.debug('[ChatGPT 导航] 无法补齐完整会话，保留页面中的消息。');
+                    this.updateViewMeta();
+                }
+            });
+        }
+
+        async getConversationApiSnapshot(signal = this.navigationSnapshotController.signal, force = false) {
             if (this.config.conversationExportUseConversationApiAssets === false) return null;
             const conversationId = this.getCurrentConversationId();
             if (!conversationId) return null;
@@ -8077,6 +8132,7 @@
                         this.cacheConversationRecordLabel(index, { identity: prompt.identity, fullLabel: prompt.text || '[图片或附件]' });
                     });
                     this.scheduleConversationRebuild(0);
+                    this.scheduleGeneratedImageRefresh(0);
                 }
                 return snapshot;
             }).finally(() => {
@@ -9272,12 +9328,12 @@
             this.updateViewMeta();
         }
 
-        scheduleGeneratedImageRefresh(delay = 140, includeApi = false) {
+        scheduleGeneratedImageRefresh(delay = 140) {
             if (!this.config.enableGeneratedImageGallery) return;
             window.clearTimeout(this.generatedImageRefreshTimer);
             this.generatedImageRefreshTimer = window.setTimeout(() => {
                 this.generatedImageRefreshTimer = 0;
-                this.refreshGeneratedImageGallery(includeApi);
+                this.refreshGeneratedImageGallery(false);
             }, Math.max(0, Number(delay) || 0));
         }
 
@@ -9982,7 +10038,7 @@
             }
             this.updateViewMeta();
             this.syncVisibility();
-            if (!this.generatedImages.length && this.activeView === 'images') {
+            if (!this.generatedImages.length && this.activeView === 'images' && !this.hasUnloadedConversationSnapshot()) {
                 this.setActiveView('headings', false);
             } else if (this.activeView === 'images') {
                 this.hydrateGeneratedImagePreviews();
