@@ -31,6 +31,25 @@ node tests/run-startup-tests.cjs
 
 ## 历史会话加载（4.8.3）
 
+同一次导航的首字节特别慢时，可在已加载标签页的 DevTools Console 读取下列数值。它不会发请求或刷新网页，也不会输出网址、Cookie 或会话标识。
+
+```js
+(() => {
+  const timing = performance.getEntriesByType('navigation')[0];
+  return {
+    requestStartMs: timing.requestStart,
+    responseStartMs: timing.responseStart,
+    connectMs: timing.connectEnd - timing.connectStart,
+    requestToFirstByteMs: timing.responseStart - timing.requestStart,
+    serverMs: Object.fromEntries(timing.serverTiming
+      .filter(entry => /^(edge|cf_rtt|page_load_[a-z_]+)$/.test(entry.name))
+      .map(entry => [entry.name, entry.duration])),
+  };
+})()
+```
+
+`requestToFirstByteMs` 包含请求发出至收到首字节的整体等待。站方披露的阶段可能重叠或只覆盖其中一部分，不能直接相加或用剩余时间推断具体慢在哪一跳。
+
 在新标签页打开[侧栏历史计时](https://chatgpt.com/#fluent-history-timing)，保持前台并展开侧栏，可以在同一标签再点开一条历史。4.8.6 最多观察两分钟，关闭报告会提前结束。它只读浏览器已有的同源资源计时与首个可见历史链接的几何状态，不修改请求、不读取响应正文，也不保存或发送报告。普通访问不启用这个诊断。
 
 时间以本次文档导航为零点。「发请求前」从资源开始到浏览器发出请求，可能包含调度、连接等阶段。「等响应头」含网络传输和服务端处理。「接收响应体」是浏览器收到头至读完整个响应的时间。未登录、侧栏折叠、没有历史、不同接口、站方预取或内存缓存都可能没有相应记录。观察器只收到已完成的资源，数字 0 代表未观察到匹配资源。首条链接可能在列表响应完成前已显示。点击后的详情只匹配点击后发起、完成时仍属于当前会话的请求；并行请求不累加为墙钟耗时。
