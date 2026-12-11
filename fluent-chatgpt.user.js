@@ -44,6 +44,9 @@
                     return false;
                 }
                 sessionStorage.setItem(guardKey, JSON.stringify({ at: Date.now(), key: entryKey }));
+                // Stop fetching the outgoing shell; waiting for the next document
+                // to commit can otherwise leave both sets of preloads in flight.
+                window.stop();
                 location.replace(home);
                 return true;
             } catch {

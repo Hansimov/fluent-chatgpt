@@ -17,14 +17,15 @@ const session = {
 function open(url, options = {}) {
   const events = {};
   const replaced = [];
+  const actions = [];
   const styled = new Error('normal userscript initialization reached');
   const listen = (name, callback) => { events[name] = callback; };
   const navigation = { currentEntry: { key: options.key || 'initial' }, addEventListener: listen };
-  const window = { navigation, addEventListener: listen };
+  const window = { navigation, addEventListener: listen, stop: () => actions.push('stop') };
   window.self = window;
   window.top = options.frame ? {} : window;
   const location = new URL(url);
-  location.replace = target => replaced.push(target);
+  location.replace = target => { actions.push('replace'); replaced.push(target); };
   try {
     script.runInNewContext({
       window, location, document: { referrer: options.referrer || '' },
@@ -34,7 +35,8 @@ function open(url, options = {}) {
   } catch (error) {
     if (error !== styled) throw error;
   }
-  return { replaced, location, events, navigation };
+  assert.equal(actions.length, replaced.length * 2);
+  return { replaced, location, events, navigation, actions };
 }
 
 for (const suffix of ['chat/', 'chat?', 'chat#', 'chat?model=example', 'chat#fluent-startup-timing',
@@ -44,7 +46,9 @@ for (const suffix of ['chat/', 'chat?', 'chat#', 'chat?model=example', 'chat#flu
 assert.deepEqual(open('https://chat.openai.com/chat').replaced, []);
 assert.deepEqual(open(alias, { frame: true }).replaced, []);
 assert.deepEqual(open(alias, { storage: { getItem() { throw new Error('storage disabled'); } } }).replaced, []);
-assert.deepEqual(open(alias, { key: 'first' }).replaced, [home]);
+const first = open(alias, { key: 'first' });
+assert.deepEqual(first.replaced, [home]);
+assert.deepEqual(first.actions, ['stop', 'replace']);
 assert.deepEqual(open(alias, { key: 'new-user-visit' }).replaced, [home]);
 assert.deepEqual(open(alias, { key: 'new-user-visit', redirects: 1 }).replaced, []);
 
