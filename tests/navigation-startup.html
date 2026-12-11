@@ -171,15 +171,37 @@
       check('new nested root is adopted without waiting for health polling', c.mainElement === nested && labels(c).includes('后挂载滚动区'), labels(c));
 
       // Timeouts must never re-publish the previous route while the network is slow.
-      c.config = { ...c.config, answerTocRouteSettleMaxMs: 200 };
+      c.config = { ...c.config, answerTocRouteSettleMaxMs: 800 };
+      const inspectOwnership = c.getConversationDomRouteState;
+      let ownershipChecks = 0;
+      c.getConversationDomRouteState = function () { ownershipChecks++; return inspectOwnership.call(this); };
       history.pushState({}, '', '/c/44444444-4444-4444-4444-444444444444');
       c.checkForRouteChange();
-      await pause(360);
+      await pause(480);
+      check('unchanged old messages sleep until mutation or the route deadline', c.routeTransitioning && ownershipChecks <= 3, ownershipChecks);
+      await pause(420);
       check('slow route does not re-publish stale messages after timeout', c.routeTransitioning && c.conversationItems.length === 0);
+      const mixedOwner = document.createElement('div');
+      mixedOwner.dataset.chatgptSelectionConversationId = '44444444-4444-4444-4444-444444444444';
+      nested.append(mixedOwner);
+      await pause(110);
+      check('mixed old and new ownership still waits past the deadline', c.routeTransitioning && c.conversationItems.length === 0);
       fixture.innerHTML = questions('慢路由已加载');
       await pause(240);
       check('slow route recovers as soon as its messages arrive', !c.routeTransitioning && labels(c) === '慢路由已加载', labels(c));
 
+      history.pushState({}, '', '/c/88888888-8888-8888-8888-888888888888');
+      c.checkForRouteChange();
+      fixture.innerHTML = '<main></main>';
+      ownershipChecks = 0;
+      await pause(440);
+      check('an empty replacement root avoids steady polling', c.routeTransitioning && ownershipChecks <= 3, ownershipChecks);
+      fixture.innerHTML = questions('慢路由已加载');
+      await pause(240);
+      check('messages in a new root wake the wait before the deadline', !c.routeTransitioning && labels(c) === '慢路由已加载');
+
+      c.config = { ...c.config, answerTocRouteSettleMaxMs: 200 };
+      c.getConversationDomRouteState = inspectOwnership;
       const branchSignature = c.getConversationDomSignature();
       history.pushState({}, '', '/c/55555555-5555-5555-5555-555555555555');
       c.checkForRouteChange();

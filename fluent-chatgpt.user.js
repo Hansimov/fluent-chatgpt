@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT 长对话性能优化、导航、搜索与归档
 // @namespace    local.chatgpt
-// @version      4.8.6
+// @version      4.8.7
 // @description  优化长对话渲染，提供 SPA 导航、生成图像画廊与按序原图 ZIP、全文搜索、安全全量加载，以及原始附件与 Artifacts 离线归档
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -15,7 +15,7 @@
 (() => {
     'use strict';
 
-    const SCRIPT_VERSION = '4.8.6';
+    const SCRIPT_VERSION = '4.8.7';
 
     // The bare /chat entry can stay on the site's legacy loading screen.
     // Keep deep links, fragments, embedded pages and other hosts untouched.
@@ -4728,7 +4728,13 @@
             // 旧版无归属属性时保留有界超时后备，不能因内容恰好相同而永久等待。
             const stillOldMessages = hasMessages && (ownership === 'previous' || ownership === 'mixed');
             if ((!settled && !timedOut) || stillOldMessages) {
-                this.scheduleRouteSettleCheck(timedOut ? 250 : Math.min(160, Math.max(40, quietMs - quietFor + 20)));
+                // No quiet interval can make old or missing messages belong to the new route.
+                // A DOM mutation or a root rebind schedules an earlier check as soon as data arrives.
+                const waitingForMessages = !hasMessages || stillOldMessages || (!domChanged && !equivalentDomIsCurrent);
+                let delay = Math.min(160, Math.max(40, quietMs - quietFor + 20));
+                if (timedOut) delay = 250;
+                else if (waitingForMessages) delay = maxMs - elapsed;
+                this.scheduleRouteSettleCheck(delay);
                 return;
             }
 
@@ -16395,10 +16401,12 @@
         const chatPath = new RegExp('^/(?:g/[^/]+/)?c/(' + id + ')/?$', 'i');
         const apiPath = new RegExp('^/(?:backend-api|__codex-api)/(conversation|conversations)(?:/(sidebar|' + id + ')(/messages)?)?/?$', 'i');
         const listeners = new AbortController();
-        let observer, timer, host, summary, paint, firstRow, clickAt, clickedId, detail;
+        let observer, timer, host, summary, paint, firstMounted, lastUnseen, firstRow, clickAt, clickedId, detail;
         let firstList, firstPage, listCount = 0, pages = 0, details = 0;
         let wasHidden = document.hidden;
         const started = performance.now();
+        let lastVisibilityAt = started, lastHidden = document.hidden, visibleMs = 0, visibleAtRow;
+        const startupGroups = new Map();
         const seconds = n => Number.isFinite(n) && n >= 0 ? (n / 1000).toFixed(2) + ' 秒' : '未记录';
         const duration = (from, to) => from > 0 && to >= from ? seconds(to - from) : '未记录';
 
@@ -16407,25 +16415,57 @@
             return chatPath.exec(link.pathname)?.[1].toLowerCase() || '';
         }
 
-        function visibleLink() {
-            for (const root of document.querySelectorAll(sidebar)) {
-                if (root.closest('[hidden], [inert], [aria-hidden="true"]')) continue;
-                for (const link of root.querySelectorAll('a[href*="/c/"]')) {
-                    if (!historyLinkId(link) || link.closest('[hidden], [inert], [aria-hidden="true"]')) continue;
-                    if (link.checkVisibility && !link.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
-                    const r = link.getBoundingClientRect();
-                    if (r.width && r.height && r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth) return true;
+        function observeRows(now) {
+            if (firstRow != null || (document.hidden && firstMounted != null)) return;
+            for (const link of document.querySelectorAll(`:is(${sidebar}) a[href*="/c/"]`)) {
+                if (!historyLinkId(link)) continue;
+                firstMounted ??= now;
+                if (document.hidden) break;
+                if (link.closest('[hidden], [inert], [aria-hidden="true"]')) continue;
+                if (link.checkVisibility && !link.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+                const r = link.getBoundingClientRect();
+                if (r.width && r.height && r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth) {
+                    firstRow = now;
+                    visibleAtRow = visibleMs + (lastHidden ? 0 : now - lastVisibilityAt);
+                    return;
                 }
             }
-            return false;
+            if (!document.hidden) lastUnseen = now;
+        }
+
+        function recordStartup(group, entry, cached) {
+            const { startTime, responseEnd } = entry;
+            if (!(responseEnd > 0 && startTime >= 0 && startTime <= responseEnd) ||
+                (firstRow != null && startTime > firstRow)) return;
+            const stats = startupGroups.get(group) || { total: 0, cached: 0, first: startTime, before: 0, across: 0, lastAcross: 0 };
+            stats.total++;
+            if (cached) stats.cached++;
+            stats.first = Math.min(stats.first, startTime);
+            if (firstRow != null && responseEnd > firstRow) {
+                stats.across++;
+                stats.lastAcross = Math.max(stats.lastAcross, responseEnd);
+            } else stats.before = Math.max(stats.before, responseEnd);
+            startupGroups.set(group, stats);
         }
 
         function record(entry) {
-            if (!entry.name.startsWith(location.origin + '/backend-api/conversation') &&
-                !entry.name.startsWith(location.origin + '/__codex-api/conversation')) return;
+            if (!entry.name.startsWith(location.origin + '/')) {
+                if (entry.name.startsWith('https://auth.openai.com/') || entry.name.startsWith('https://ab.chatgpt.com/')) {
+                    recordStartup('外部初始化候选', entry, entry.deliveryType === 'cache');
+                }
+                return;
+            }
             const url = new URL(entry.name);
             const match = apiPath.exec(url.pathname);
-            if (!match) return;
+            const cached = entry.deliveryType === 'cache' || (entry.transferSize === 0 && entry.encodedBodySize > 0);
+            if (!match) {
+                const path = url.pathname;
+                if (path.startsWith('/cdn/assets/') && /\.m?js$/i.test(path)) recordStartup('同源脚本', entry, cached);
+                else if (path.startsWith('/cdn/assets/') && /\.css$/i.test(path)) recordStartup('同源样式', entry, cached);
+                else if (/^\/(?:api\/auth\/session|(?:backend-api|__codex-api)\/me)\/?$/.test(path)) recordStartup('账号初始化', entry, cached);
+                else if (/^\/(?:backend-api|__codex-api)\//.test(path)) recordStartup('其他同源 API', entry, cached);
+                return;
+            }
             const [, collection, item, messages] = match;
             const list = collection === 'conversations' && (!item || (item === 'sidebar' && !messages));
             if (!list && (!item || item === 'sidebar')) return;
@@ -16433,7 +16473,7 @@
             const firstByte = entry.finalResponseHeadersStart || entry.responseStart;
             const sample = { start: entry.startTime, request: entry.requestStart, firstByte, end: entry.responseEnd,
                 bytes: entry.encodedBodySize, status: entry.responseStatus, worker: entry.workerStart > 0,
-                cached: entry.deliveryType === 'cache' || (entry.transferSize === 0 && entry.encodedBodySize > 0) };
+                cached };
             if (list) {
                 if (url.searchParams.get('is_archived') === 'true') return;
                 if (Number(url.searchParams.get('offset')) > 0 || url.searchParams.get('cursor') ||
@@ -16486,7 +16526,21 @@
                 document.body.append(host);
             }
             const lines = ['首次内容绘制 ' + seconds(paint) + '，首次观察到可见历史链接 ' + seconds(firstRow),
+                '首次检测到已挂载 ' + seconds(firstMounted) + '，上次前台未见 ' + seconds(lastUnseen),
                 '已完成的匹配资源：列表 ' + listCount + '，含分页参数 ' + pages + '，详情或消息 ' + details];
+            const nav = performance.getEntriesByType('navigation')[0];
+            lines.push('主文档首字节 ' + seconds(nav?.responseStart || undefined) + '，HTML 收完 ' +
+                seconds(nav?.responseEnd || undefined) + '，DOMContentLoaded 完成 ' + seconds(nav?.domContentLoadedEventEnd || undefined));
+            if (firstRow != null) {
+                lines.push('脚本从 ' + seconds(started) + ' 开始观察，至首见采样：前台 ' + seconds(visibleAtRow) +
+                    '，后台 ' + seconds(Math.max(0, firstRow - started - visibleAtRow)) + '。');
+            }
+            for (const [name, stats] of startupGroups) {
+                lines.push(name + '：' + stats.total + ' 项（缓存迹象 ' + stats.cached + '），最早发起 ' + seconds(stats.first) +
+                    '，' + (firstRow == null ? '目前' : '首见采样前') + '最晚收完 ' + seconds(stats.before || undefined) +
+                    (firstRow == null ? '' : '，跨首见采样 ' + stats.across + (stats.across ? ' 项，最晚收完 ' + seconds(stats.lastAcross) : ' 项')));
+            }
+            lines.push('资源分组仅计首见采样时或之前发起、已观察到完成的请求；时间重叠不能证明阻塞。');
             if (firstList) {
                 lines.push(describe('最早发起的列表', firstList));
                 if (paint != null) lines.push(firstList.start >= paint
@@ -16516,7 +16570,7 @@
             if (!isHomepage() && !chatPath.test(location.pathname)) { dismiss(); return; }
             const now = performance.now();
             if (!host) paint = performance.getEntriesByName('first-contentful-paint', 'paint')[0]?.startTime;
-            if (firstRow == null && !document.hidden && visibleLink()) firstRow = now;
+            observeRows(now);
             const done = now - started >= 120000;
             if (paint != null || (firstRow != null && now - firstRow >= 800) || done) report(done);
             if (done) stop();
@@ -16525,7 +16579,14 @@
             observer = new PerformanceObserver(batch => batch.getEntries().forEach(record));
             observer.observe({ type: 'resource', buffered: true });
         } catch { observer?.disconnect(); observer = null; }
-        document.addEventListener('visibilitychange', () => { wasHidden ||= document.hidden; }, { signal: listeners.signal });
+        document.addEventListener('visibilitychange', () => {
+            const now = performance.now();
+            if (!lastHidden) visibleMs += now - lastVisibilityAt;
+            lastVisibilityAt = now;
+            lastHidden = document.hidden;
+            wasHidden ||= lastHidden;
+            tick();
+        }, { signal: listeners.signal });
         document.addEventListener('click', event => {
             if (event.button !== 0 || event.altKey || event.ctrlKey || event.shiftKey || event.metaKey) return;
             const selected = historyLinkId(event.target.closest?.('a[href]'));
@@ -16543,14 +16604,15 @@
     if (location.hash === '#fluent-history-timing' && isHomepage()) measureSidebarHistory();
     if (isHomepage()) {
         // 首页没有消息时只保留样式。首次回答也可能先于 /c/ 路由挂载（例如临时聊天）。
+        const outsideTranscript = 'nav, aside, [role="navigation"], #stage-slideover-sidebar, button, [role="dialog"]';
         const messages = `${TURN_SELECTOR}, ${NATIVE_MESSAGE_SELECTOR}, [data-content-search-unit-key$=":user"], [data-content-search-unit-key$=":assistant"], [data-conversation-role="user"], [data-conversation-role="assistant"], .sr-only`;
         const isMessage = (element) => {
-            if (element.closest('nav, aside, button, [role="dialog"]')) return false;
+            if (element.closest(outsideTranscript)) return false;
             if (!element.matches('.sr-only:not([data-conversation-role])')) return true;
             return Boolean(element.closest(CONVERSATION_ROOT_SELECTOR) && !element.closest('header, footer, a') &&
                 screenReaderMessageRole(element.textContent.replace(/\s+/g, ' ').trim()));
         };
-        const containsMessage = (node) => node instanceof Element && (
+        const containsMessage = (node) => node instanceof Element && !node.matches(outsideTranscript) && (
             (node.matches(messages) && isMessage(node)) ||
             (node.firstElementChild && Array.from(node.querySelectorAll(messages)).some(isMessage))
         );
@@ -16570,7 +16632,7 @@
             for (const record of records) {
                 const element = record.target instanceof Element ? record.target : record.target.parentElement;
                 // History rows hydrate inside an existing sidebar; they cannot contain main transcript turns.
-                if (element?.closest('nav, aside, button, [role="dialog"]')) continue;
+                if (element?.closest(outsideTranscript)) continue;
                 if ((element?.matches(messages) && isMessage(element)) ||
                     (record.type === 'childList' && Array.from(record.addedNodes).some(containsMessage))) {
                     startAnswerToc();

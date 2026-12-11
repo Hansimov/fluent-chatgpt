@@ -57,6 +57,22 @@ if (window.name !== 'empty-home-fixture') {
       win.dispatchEvent(new win.PageTransitionEvent('pageshow', { persisted: true }));
       await tick();
       check('composer, sidebar labels, hash/search and restored empty homepage stay light', !controller(route));
+      let sidebarScans = 0;
+      for (const kind of ['aria', 'drawer']) {
+        const sidebar = doc.createElement('div');
+        if (kind === 'aria') sidebar.setAttribute('role', 'navigation');
+        else sidebar.id = 'stage-slideover-sidebar';
+        const originalQuery = sidebar.querySelectorAll.bind(sidebar);
+        sidebar.querySelectorAll = selector => { sidebarScans++; return originalQuery(selector); };
+        sidebar.innerHTML = '<span class="sr-only">ChatGPT</span><div data-message-author-role="user">Sidebar preview</div>';
+        doc.body.append(sidebar);
+        await tick();
+        sidebar.append(doc.createElement('span'));
+        await tick();
+        sidebar.remove();
+      }
+      check('mounting or updating a native sidebar does not scan its rows or start the transcript controller',
+        sidebarScans === 0 && !controller(route));
       const readCount = paintReads(route);
       win.history.replaceState({}, '', '/#fluent-startup-timing');
       await new Promise(resolve => setTimeout(resolve, 180));
@@ -200,7 +216,14 @@ if (window.name !== 'empty-home-fixture') {
       check('history probe requires the exact fragment at document start', historyObservers === 0 && !od.getElementById('fluent-history-report'));
       off.remove();
 
-      const historyProbe = await home('', { url: '/#fluent-history-timing', configure: instruments });
+      let historyClock = 1000;
+      const historyProbe = await home('', { url: '/#fluent-history-timing', configure(w) {
+        instruments(w);
+        w.performance.now = () => historyClock;
+        const getEntries = w.performance.getEntriesByType.bind(w.performance);
+        w.performance.getEntriesByType = type => type === 'navigation' ?
+          [{ responseStart: 90, responseEnd: 480, domContentLoadedEventEnd: 850 }] : getEntries(type);
+      } });
       const hw = historyProbe.contentWindow, hd = historyProbe.contentDocument;
       const reportText = () => hd.getElementById('fluent-history-report')?.shadowRoot?.textContent || '';
       const chatId = '22222222-2222-2222-2222-222222222222';
@@ -228,9 +251,32 @@ if (window.name !== 'empty-home-fixture') {
         reportText().includes('首次绘制后 0.20 秒 发起') && reportText().includes('4.0 KiB'));
       check('cache and worker are labelled and a hidden sidebar link is not a visible row',
         reportText().includes('缓存迹象') && reportText().includes('Service Worker') && reportText().includes('可见历史链接 未记录'));
+      check('document and mounted times are independent of row visibility',
+        reportText().includes('主文档首字节 0.09 秒，HTML 收完 0.48 秒，DOMContentLoaded 完成 0.85 秒') &&
+        reportText().includes('首次检测到已挂载 1.00 秒'));
+      historyClock = 1400;
+      Object.defineProperty(hd, 'hidden', { configurable: true, value: true });
+      hd.dispatchEvent(new hw.Event('visibilitychange'));
       link.hidden = false;
+      historyClock = 3000;
+      delete hd.hidden;
+      hd.dispatchEvent(new hw.Event('visibilitychange'));
+      feed([sample('/cdn/assets/a.js?secret-fixture', { startTime: 500, responseEnd: 900, deliveryType: 'cache' }),
+        sample('/cdn/assets/b.mjs', { startTime: 2500, responseEnd: 3500 }),
+        sample('/cdn/assets/late.js', { startTime: 3100, responseEnd: 3900 }),
+        sample('/cdn/assets/main.css', { startTime: 450, responseEnd: 700 }),
+        sample('/api/auth/session', { startTime: 700, responseEnd: 800 }),
+        sample('https://ab.chatgpt.com/secret-fixture', { startTime: 800, responseEnd: 950 }),
+        sample('https://ab.chatgpt.com.invalid/secret-fixture', { startTime: 1000, responseEnd: 1100 })]);
       await new Promise(resolve => setTimeout(resolve, 350));
       check('visible sidebar history link gets its own independent timestamp', /可见历史链接 \d+\.\d+ 秒/.test(reportText()));
+      check('foreground and hidden time are bounded by reporter start and first visible sample',
+        reportText().includes('脚本从 1.00 秒 开始观察，至首见采样：前台 0.40 秒，后台 1.60 秒'));
+      check('startup resources before and across the row are distinguished; later starts excluded',
+        reportText().includes('同源脚本：2 项（缓存迹象 1），最早发起 0.50 秒，首见采样前最晚收完 0.90 秒，跨首见采样 1 项，最晚收完 3.50 秒'));
+      check('startup categories contain only fixed labels and exclude unrelated origins',
+        ['同源样式：1 项', '账号初始化：1 项', '其他同源 API：', '外部初始化候选：1 项'].every(v => reportText().includes(v)) &&
+        !reportText().includes('secret-fixture') && !reportText().includes('/cdn/assets'));
       link.addEventListener('click', e => e.preventDefault(), { once: true });
       link.click();
       hw.history.pushState({}, '', '/c/' + chatId);
