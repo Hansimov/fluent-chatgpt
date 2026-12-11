@@ -8,7 +8,7 @@ const { promisify } = require('node:util');
 
 async function main() {
   const fixture = process.argv[2] || 'markdown-assets.html';
-  if (!['markdown-assets.html', 'conversation-export.html', 'navigation-demand.html'].includes(fixture)) throw new Error('Unsupported fixture');
+  if (!['markdown-assets.html', 'conversation-export.html', 'navigation-demand.html', 'homepage-startup.html'].includes(fixture)) throw new Error('Unsupported fixture');
   const chrome = [process.env.CHROME_PATH, 'C:/Program Files/Google/Chrome/Application/chrome.exe',
     'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe', '/usr/bin/google-chrome', '/usr/bin/chromium',
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].filter(Boolean).find(fs.existsSync);

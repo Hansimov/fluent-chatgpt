@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>Homepage startup regression</title>
+<body><pre id="result">pending</pre>
+<script>
+if (window.name !== 'empty-home-fixture') {
+  (async () => {
+    const checks = [];
+    const check = (name, result) => checks.push({ name, pass: Boolean(result) });
+    const controller = frame => frame.contentWindow.__cgptAnswerTocController;
+    async function home(markup = '', priorConversation = false) {
+      const frame = document.createElement('iframe');
+      frame.name = 'empty-home-fixture';
+      frame.src = '/homepage-startup.html';
+      const ready = new Promise(resolve => { frame.onload = resolve; });
+      document.body.append(frame);
+      await ready;
+      const win = frame.contentWindow, doc = win.document;
+      if (priorConversation) {
+        win.history.replaceState({}, '', '/c/11111111-1111-1111-1111-111111111111');
+        win.history.pushState({}, '', '/?model=test#home');
+      } else win.history.replaceState({}, '', '/?model=test#home');
+      win.__CGPT_TOC_TEST_MODE__ = true;
+      win.unsafeWindow = win;
+      win.GM_addStyle = css => { const style = doc.createElement('style'); style.textContent = css; doc.head.append(style); };
+      win.fetch = () => { throw new Error('Unexpected network request'); };
+      doc.body.innerHTML = '<nav><span class="sr-only">ChatGPT said:</span></nav><main><textarea></textarea>' + markup + '</main>';
+      const script = doc.createElement('script');
+      script.src = '/fluent-chatgpt.user.js';
+      const loaded = new Promise((resolve, reject) => { script.onload = resolve; script.onerror = reject; });
+      doc.head.append(script);
+      await loaded;
+      return frame;
+    }
+    const tick = () => new Promise(resolve => setTimeout(resolve, 40));
+    try {
+      const route = await home();
+      const win = route.contentWindow, doc = win.document;
+      check('empty homepage retains editor CSS without mounting the navigation host',
+        doc.head.querySelector('style')?.textContent.includes('targeted-action-selection') &&
+        !controller(route) && !doc.getElementById('cgpt-answer-toc-host'));
+      doc.querySelector('textarea').value = 'draft';
+      doc.querySelector('main').append(doc.createTextNode('Loading recent chats'));
+      win.history.pushState({}, '', '/?model=another#composer');
+      win.dispatchEvent(new win.PageTransitionEvent('pageshow', { persisted: true }));
+      await tick();
+      check('composer, sidebar labels, hash/search and restored empty homepage stay light', !controller(route));
+      win.history.pushState({}, '', '/c/11111111-1111-1111-1111-111111111111');
+      await tick();
+      check('SPA URL alone starts the controller before messages arrive', controller(route)?.host?.isConnected);
+      const first = controller(route);
+      win.dispatchEvent(new win.PopStateEvent('popstate'));
+      win.dispatchEvent(new win.PageTransitionEvent('pageshow', { persisted: true }));
+      check('additional route signals cannot create another controller', controller(route) === first &&
+        doc.querySelectorAll('#cgpt-answer-toc-host').length === 1);
+      route.remove();
+
+      const historyPage = await home('', true);
+      historyPage.contentWindow.history.back();
+      for (let i = 0; i < 15 && !controller(historyPage); i++) await tick();
+      check('browser back to a conversation starts navigation before messages arrive', controller(historyPage)?.host?.isConnected);
+      historyPage.remove();
+
+      const initial = await home('<div data-message-author-role="user">First question</div>');
+      check('direct homepage with an already hydrated message starts immediately', controller(initial)?.host?.isConnected);
+      initial.remove();
+
+      const temporary = await home();
+      const turn = temporary.contentDocument.createElement('article');
+      temporary.contentDocument.querySelector('main').append(turn);
+      await tick();
+      turn.setAttribute('data-chatgpt-search-unit-key', 'turn:0:user');
+      await tick();
+      check('late identity on an existing turn starts even while URL stays at root', controller(temporary)?.host?.isConnected);
+      temporary.remove();
+
+      const legacy = await home();
+      const role = legacy.contentDocument.createElement('span');
+      role.className = 'sr-only';
+      legacy.contentDocument.querySelector('main').append(role);
+      role.textContent = 'ChatGPT said:';
+      await tick();
+      check('legacy screen-reader message marker starts without a conversation URL', controller(legacy)?.host?.isConnected);
+      legacy.remove();
+    } catch (error) { checks.push({ name: 'unexpected error', pass: false, detail: String(error) }); }
+    document.documentElement.dataset.testCount = String(checks.length);
+    document.documentElement.dataset.testsPassed = String(checks.every(item => item.pass));
+    document.getElementById('result').textContent = JSON.stringify({ checks });
+  })();
+}
+</script></html>

@@ -19,13 +19,14 @@ try {
     ['conversation-parsing.html', 'conversation parsing'],
     ['conversation-export.html', 'conversation export'],
     ['navigation-demand.html', 'on-demand history'],
+    ['homepage-startup.html', 'lightweight homepage startup'],
     ['markdown-assets.html', 'Markdown attachments and directory export'],
     ['navigation-jump.html', 'virtualized question navigation'],
     ['navigation-tabs.html', 'responsive navigation tabs'],
     ['selection-actions.html', 'selection action suppression'],
   ]) {
     if (process.argv[2] && process.argv[2] !== fixture) continue;
-    if (['markdown-assets.html', 'conversation-export.html', 'navigation-demand.html'].includes(fixture)) {
+    if (['markdown-assets.html', 'conversation-export.html', 'navigation-demand.html', 'homepage-startup.html'].includes(fixture)) {
       execFileSync(process.execPath, [path.join(__dirname, 'run-realtime-tests.cjs'), fixture], { stdio: 'inherit', windowsHide: true, timeout: 45000 });
       continue;
     }

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT 长对话性能优化、导航、搜索与归档
 // @namespace    local.chatgpt
-// @version      4.8.3
+// @version      4.8.4
 // @description  优化长对话渲染，提供 SPA 导航、生成图像画廊与按序原图 ZIP、全文搜索、安全全量加载，以及原始附件与 Artifacts 离线归档
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -15,7 +15,7 @@
 (() => {
     'use strict';
 
-    const SCRIPT_VERSION = '4.8.3';
+    const SCRIPT_VERSION = '4.8.4';
 
     const CONFIG = Object.freeze({
         // 单条回答本身非常长时再开启。默认关闭，兼容性更稳。
@@ -281,6 +281,11 @@
     const TURN_SELECTOR = ':is([data-testid^="conversation-turn-"], [data-cgpt-turn])';
     const NATIVE_MESSAGE_SELECTOR = ':is([data-message-author-role="user"], [data-message-author-role="assistant"], [data-chatgpt-search-unit-key$=":user"], [data-chatgpt-search-unit-key$=":assistant"])';
     const ROLE_MARKER_SELECTOR = '.sr-only, [data-conversation-role]';
+    function screenReaderMessageRole(label) {
+        if (/^(?:you(?: said)?|你说|你說|您说|您說)\s*[:：]?$/i.test(label)) return 'user';
+        if (/^(?:chatgpt(?:\s*(?:said|says|说|說))?|assistant)\s*[:：]?$/i.test(label)) return 'assistant';
+        return '';
+    }
     const ROLE_STRUCTURE_SELECTOR = `${TRANSCRIPT_SELECTOR}, ${NATIVE_MESSAGE_SELECTOR}, [data-content-search-unit-key], [data-cgpt-turn], ${ROLE_MARKER_SELECTOR}`;
     const ASSISTANT_SELECTOR = ':is([data-message-author-role="assistant"], [data-chatgpt-search-unit-key$=":assistant"], [data-cgpt-message-role="assistant"])';
     const USER_SELECTOR = ':is([data-message-author-role="user"], [data-chatgpt-search-unit-key$=":user"], [data-cgpt-message-role="user"])';
@@ -4808,10 +4813,7 @@
                     turn.getAttribute('data-chatgpt-search-unit-key') || turn.getAttribute('data-content-search-unit-key') || '',
                 )?.[1] || marker?.getAttribute('data-conversation-role');
                 const role = /^(?:user|assistant)$/.test(semanticRole || '') ? semanticRole
-                    : /^(?:you(?: said)?|你说|你說|您说|您說)\s*[:：]?$/i.test(label)
-                    ? 'user'
-                    : /^(?:chatgpt(?:\s*(?:said|says|说|說))?|assistant)\s*[:：]?$/i.test(label)
-                        ? 'assistant' : '';
+                    : screenReaderMessageRole(label);
                 // 原生 role 存在时沿用原生节点，避免外层 turn + 内层 message 双重计数。
                 const nativeRole = turn.matches(NATIVE_MESSAGE_SELECTOR) || turn.querySelector(NATIVE_MESSAGE_SELECTOR) ||
                     turn.parentElement?.closest(NATIVE_MESSAGE_SELECTOR);
@@ -16208,17 +16210,58 @@
 
     let answerTocStarted = false;
     let bodyObserver = null;
+    let homepageListeners = null;
     const startAnswerToc = () => {
         if (answerTocStarted || !document.body) return;
         answerTocStarted = true;
         bodyObserver?.disconnect();
+        homepageListeners?.abort();
         document.removeEventListener('DOMContentLoaded', startAnswerToc);
         const controller = new AnswerTocController(CONFIG);
         if (window.__CGPT_TOC_TEST_MODE__) window.__cgptAnswerTocController = controller;
         controller.start();
     };
 
-    if (document.body) {
+    if (location.pathname === '/') {
+        // 首页没有消息时只保留样式。首次回答也可能先于 /c/ 路由挂载（例如临时聊天）。
+        const messages = `${TURN_SELECTOR}, ${NATIVE_MESSAGE_SELECTOR}, [data-content-search-unit-key$=":user"], [data-content-search-unit-key$=":assistant"], [data-conversation-role="user"], [data-conversation-role="assistant"], .sr-only`;
+        const isMessage = (element) => {
+            if (element.closest('nav, aside, button, [role="dialog"]')) return false;
+            if (!element.matches('.sr-only:not([data-conversation-role])')) return true;
+            return Boolean(element.closest(CONVERSATION_ROOT_SELECTOR) && !element.closest('header, footer, a') &&
+                screenReaderMessageRole(element.textContent.replace(/\s+/g, ' ').trim()));
+        };
+        const containsMessage = (node) => node instanceof Element && (
+            (node.matches(messages) && isMessage(node)) ||
+            (node.firstElementChild && Array.from(node.querySelectorAll(messages)).some(isMessage))
+        );
+        const checkRoute = () => {
+            if (location.pathname !== '/') startAnswerToc();
+        };
+        const checkPage = () => {
+            if (location.pathname !== '/' || containsMessage(document.body)) startAnswerToc();
+        };
+        homepageListeners = new AbortController();
+        const options = { signal: homepageListeners.signal };
+        window.navigation?.addEventListener('currententrychange', checkRoute, options);
+        window.addEventListener('popstate', checkRoute, options);
+        window.addEventListener('pageshow', (event) => { if (event.persisted) checkPage(); }, options);
+        bodyObserver = new MutationObserver((records) => {
+            if (location.pathname !== '/') { startAnswerToc(); return; }
+            for (const record of records) {
+                const element = record.target instanceof Element ? record.target : record.target.parentElement;
+                if ((element?.matches(messages) && isMessage(element)) ||
+                    (record.type === 'childList' && Array.from(record.addedNodes).some(containsMessage))) {
+                    startAnswerToc();
+                    return;
+                }
+            }
+        });
+        bodyObserver.observe(document, { subtree: true, childList: true, characterData: true,
+            attributes: true, attributeFilter: ['data-testid', 'data-message-author-role', 'data-chatgpt-search-unit-key',
+                'data-content-search-unit-key', 'data-conversation-role'] });
+        checkPage();
+    } else if (document.body) {
         startAnswerToc();
     } else {
         // ChatGPT 的 HTML 可以流式传输；正文已绘制时 DOMContentLoaded 仍可能没触发。
