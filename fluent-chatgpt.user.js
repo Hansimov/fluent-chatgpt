@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT 长对话性能优化、导航、搜索与归档
 // @namespace    local.chatgpt
-// @version      4.8.4
+// @version      4.8.5
 // @description  优化长对话渲染，提供 SPA 导航、生成图像画廊与按序原图 ZIP、全文搜索、安全全量加载，以及原始附件与 Artifacts 离线归档
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -15,7 +15,46 @@
 (() => {
     'use strict';
 
-    const SCRIPT_VERSION = '4.8.4';
+    const SCRIPT_VERSION = '4.8.5';
+
+    // The bare /chat entry can stay on the site's legacy loading screen.
+    // Keep deep links, fragments, embedded pages and other hosts untouched.
+    if (window.top === window.self && location.origin === 'https://chatgpt.com') {
+        const home = 'https://chatgpt.com/';
+        const alias = home + 'chat';
+        const guardKey = 'fluent-chatgpt:chat-home-redirect';
+        let handled = false;
+        const useOfficialHomepage = (event) => {
+            if (location.href !== alias) {
+                handled = false;
+                return false;
+            }
+            if (handled) return false;
+            handled = true;
+            try {
+                const previous = JSON.parse(sessionStorage.getItem(guardKey) || 'null');
+                const entryKey = window.navigation?.currentEntry?.key;
+                const returnedFromHome = event?.from?.url === home || document.referrer === home ||
+                    (!event && performance.getEntriesByType('navigation')[0]?.redirectCount > 0);
+                // A normal new visit has a fresh history entry. A replacement/
+                // server redirect or a SPA return from home can be the same trip.
+                if (previous && Date.now() - previous.at < 120000 &&
+                    (!entryKey || previous.key === entryKey || returnedFromHome)) {
+                    sessionStorage.removeItem(guardKey);
+                    return false;
+                }
+                sessionStorage.setItem(guardKey, JSON.stringify({ at: Date.now(), key: entryKey }));
+                location.replace(home);
+                return true;
+            } catch {
+                // With storage unavailable we cannot safely detect a redirect loop.
+                return false;
+            }
+        };
+        if (useOfficialHomepage()) return;
+        window.navigation?.addEventListener('currententrychange', useOfficialHomepage);
+        window.addEventListener('popstate', useOfficialHomepage);
+    }
 
     const CONFIG = Object.freeze({
         // 单条回答本身非常长时再开启。默认关闭，兼容性更稳。
@@ -16222,7 +16261,112 @@
         controller.start();
     };
 
-    if (location.pathname === '/') {
+    const isHomepage = () => {
+        const path = location.pathname;
+        return path === '/' || path === '/chat' || path === '/chat/';
+    };
+
+    function measureHomepageStartup() {
+        const started = performance.now();
+        let wasHidden = document.hidden;
+        let editorAt = null;
+        const listeners = new AbortController();
+        const interval = window.setInterval(sample, 100);
+        document.addEventListener('visibilitychange', () => { wasHidden ||= document.hidden; }, { signal: listeners.signal });
+        window.addEventListener('pagehide', stop, { signal: listeners.signal });
+
+        function stop() {
+            window.clearInterval(interval);
+            listeners.abort();
+        }
+
+        function hasRenderBox(element) {
+            const box = element.getBoundingClientRect();
+            return box.width > 0 && box.height > 0 &&
+                (!element.checkVisibility || element.checkVisibility({ opacityProperty: true, visibilityProperty: true }));
+        }
+
+        function isUsableComposer(element) {
+            if (element.closest('nav, aside, dialog, [role="dialog"], [role="search"], [inert], [aria-hidden="true"]')) return false;
+            if (element.matches(':disabled, [aria-disabled="true"], [aria-readonly="true"]')) return false;
+            if (element instanceof HTMLTextAreaElement ? element.readOnly : !element.isContentEditable) return false;
+            const form = element.closest('form');
+            const identified = element.id === 'prompt-textarea' || element.getAttribute('name') === 'prompt-textarea' ||
+                element.closest('[data-testid="composer-text-input"], [data-testid="composer"]');
+            // The anonymous form may precede the rich editor. A generic textarea or ProseMirror
+            // elsewhere on the page is insufficient to identify the ChatGPT prompt.
+            if (!identified && !(form && (form.querySelector('[data-testid="send-button"]') ||
+                /^(?:ask chatgpt|message chatgpt|询问\s*chatgpt|詢問\s*chatgpt)$/i.test(element.getAttribute('placeholder')?.trim() || '')))) return false;
+            if (!hasRenderBox(element)) return false;
+            const rect = element.getBoundingClientRect();
+            const left = Math.max(0, rect.left), right = Math.min(innerWidth, rect.right);
+            const top = Math.max(0, rect.top), bottom = Math.min(innerHeight, rect.bottom);
+            if (right <= left || bottom <= top) return false;
+            return element.contains(document.elementFromPoint((left + right) / 2, (top + bottom) / 2));
+        }
+
+        function sample() {
+            if (!isHomepage()) { stop(); return; }
+            const now = performance.now();
+            if (editorAt === null && !document.hidden) {
+                const candidates = document.querySelectorAll('textarea, [contenteditable]');
+                if (Array.from(candidates).some(isUsableComposer)) editorAt = now;
+            }
+            const paint = performance.getEntriesByName('first-contentful-paint', 'paint')[0]?.startTime;
+            // Give Chrome time to publish FCP. Freeze its value before drawing our own UI.
+            if (editorAt !== null && !paint && now - editorAt < 800) return;
+            if (editorAt === null && now - started < 60000) return;
+            stop();
+            if (!document.body) return;
+
+            const nav = performance.getEntriesByType('navigation')[0];
+            const seconds = value => value > 0 ? (value / 1000).toFixed(2) + ' 秒' : '未记录';
+            const lines = [
+                '主文档首字节　' + seconds(nav?.responseStart),
+                'HTML 接收完成　' + seconds(nav?.responseEnd),
+                '首次内容绘制　' + seconds(paint),
+                '原生输入框首次可用　' + seconds(editorAt),
+            ];
+            if (editorAt === null) {
+                const challenge = Array.from(document.querySelectorAll('#challenge-stage, #challenge-running, #cf-challenge-running, #challenge-form')).some(hasRenderBox);
+                const login = Array.from(document.querySelectorAll('form input[autocomplete="username"], form[action*="login" i] input[type="email"]')).some(hasRenderBox);
+                const state = challenge ? '检测到验证页面' : login ? '检测到登录表单' : '未识别到可用的原生输入框';
+                lines.push('60 秒超时：' + state);
+            }
+            if (wasHidden) lines.push('页面曾在后台，本次包含后台等待。');
+            lines.push('时间从导航开始计算；脚本在 ' + seconds(started) + ' 开始检查，采样间隔约 100 毫秒。');
+            const host = document.createElement('aside');
+            host.id = 'fluent-startup-report';
+            host.style.cssText = 'position:fixed;top:12px;right:12px;z-index:2147483647;max-width:calc(100vw - 24px)';
+            const shadow = host.attachShadow({ mode: 'open' });
+            const panel = document.createElement('div');
+            panel.style.cssText = 'padding:12px 16px;border:1px solid #87919c;border-radius:8px;background:#fff;color:#17212b;font:14px/1.5 system-ui;box-shadow:0 2px 8px #0002';
+            const title = document.createElement('strong');
+            title.textContent = 'ChatGPT 首页计时';
+            const summary = document.createElement('div');
+            summary.style.whiteSpace = 'pre-line';
+            summary.textContent = lines.join('\n');
+            const close = document.createElement('button');
+            close.type = 'button';
+            close.textContent = '关闭';
+            const reportListeners = new AbortController();
+            const dismiss = () => { reportListeners.abort(); host.remove(); };
+            const leaveHomepage = () => { if (!isHomepage()) dismiss(); };
+            const opts = { signal: reportListeners.signal };
+            close.addEventListener('click', dismiss, opts);
+            window.navigation?.addEventListener('currententrychange', leaveHomepage, opts);
+            window.addEventListener('popstate', leaveHomepage, opts);
+            window.addEventListener('pagehide', dismiss, opts);
+            panel.append(title, summary, close);
+            shadow.append(panel);
+            document.body.append(host);
+        }
+
+        sample();
+    }
+
+    if (location.hash === '#fluent-startup-timing' && isHomepage()) measureHomepageStartup();
+    if (isHomepage()) {
         // 首页没有消息时只保留样式。首次回答也可能先于 /c/ 路由挂载（例如临时聊天）。
         const messages = `${TURN_SELECTOR}, ${NATIVE_MESSAGE_SELECTOR}, [data-content-search-unit-key$=":user"], [data-content-search-unit-key$=":assistant"], [data-conversation-role="user"], [data-conversation-role="assistant"], .sr-only`;
         const isMessage = (element) => {
@@ -16236,10 +16380,10 @@
             (node.firstElementChild && Array.from(node.querySelectorAll(messages)).some(isMessage))
         );
         const checkRoute = () => {
-            if (location.pathname !== '/') startAnswerToc();
+            if (!isHomepage()) startAnswerToc();
         };
         const checkPage = () => {
-            if (location.pathname !== '/' || containsMessage(document.body)) startAnswerToc();
+            if (!isHomepage() || containsMessage(document.body)) startAnswerToc();
         };
         homepageListeners = new AbortController();
         const options = { signal: homepageListeners.signal };
@@ -16247,7 +16391,7 @@
         window.addEventListener('popstate', checkRoute, options);
         window.addEventListener('pageshow', (event) => { if (event.persisted) checkPage(); }, options);
         bodyObserver = new MutationObserver((records) => {
-            if (location.pathname !== '/') { startAnswerToc(); return; }
+            if (!isHomepage()) { startAnswerToc(); return; }
             for (const record of records) {
                 const element = record.target instanceof Element ? record.target : record.target.parentElement;
                 if ((element?.matches(messages) && isMessage(element)) ||

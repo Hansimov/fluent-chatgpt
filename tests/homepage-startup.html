@@ -7,7 +7,7 @@ if (window.name !== 'empty-home-fixture') {
     const checks = [];
     const check = (name, result) => checks.push({ name, pass: Boolean(result) });
     const controller = frame => frame.contentWindow.__cgptAnswerTocController;
-    async function home(markup = '', priorConversation = false) {
+    async function home(markup = '', { priorConversation = false, url = '/?model=test#home' } = {}) {
       const frame = document.createElement('iframe');
       frame.name = 'empty-home-fixture';
       frame.src = '/homepage-startup.html';
@@ -17,8 +17,8 @@ if (window.name !== 'empty-home-fixture') {
       const win = frame.contentWindow, doc = win.document;
       if (priorConversation) {
         win.history.replaceState({}, '', '/c/11111111-1111-1111-1111-111111111111');
-        win.history.pushState({}, '', '/?model=test#home');
-      } else win.history.replaceState({}, '', '/?model=test#home');
+        win.history.pushState({}, '', url);
+      } else win.history.replaceState({}, '', url);
       win.__CGPT_TOC_TEST_MODE__ = true;
       win.unsafeWindow = win;
       win.GM_addStyle = css => { const style = doc.createElement('style'); style.textContent = css; doc.head.append(style); };
@@ -33,6 +33,18 @@ if (window.name !== 'empty-home-fixture') {
     }
     const tick = () => new Promise(resolve => setTimeout(resolve, 40));
     try {
+      function paintReads(frame) {
+        const perf = frame.contentWindow.performance;
+        const get = perf.getEntriesByName.bind(perf);
+        let reads = 0;
+        perf.getEntriesByName = (...args) => { if (args[0] === 'first-contentful-paint') reads++; return get(...args); };
+        return () => reads;
+      }
+      async function waitForReport(frame) {
+        const doc = frame.contentDocument;
+        for (let i = 0; i < 55 && !doc.getElementById('fluent-startup-report'); i++) await tick();
+        return doc.getElementById('fluent-startup-report')?.shadowRoot;
+      }
       const route = await home();
       const win = route.contentWindow, doc = win.document;
       check('empty homepage retains editor CSS without mounting the navigation host',
@@ -44,6 +56,11 @@ if (window.name !== 'empty-home-fixture') {
       win.dispatchEvent(new win.PageTransitionEvent('pageshow', { persisted: true }));
       await tick();
       check('composer, sidebar labels, hash/search and restored empty homepage stay light', !controller(route));
+      const readCount = paintReads(route);
+      win.history.replaceState({}, '', '/#fluent-startup-timing');
+      await new Promise(resolve => setTimeout(resolve, 180));
+      check('ordinary visit and changing hash in the loaded document do not start timing',
+        readCount() === 0 && !doc.getElementById('fluent-startup-report'));
       win.history.pushState({}, '', '/c/11111111-1111-1111-1111-111111111111');
       await tick();
       check('SPA URL alone starts the controller before messages arrive', controller(route)?.host?.isConnected);
@@ -54,7 +71,88 @@ if (window.name !== 'empty-home-fixture') {
         doc.querySelectorAll('#cgpt-answer-toc-host').length === 1);
       route.remove();
 
-      const historyPage = await home('', true);
+      const chat = await home('', { url: '/chat' });
+      const chatWindow = chat.contentWindow;
+      check('a fresh empty /chat page leaves the controller unstarted', !controller(chat));
+      chatWindow.history.pushState({}, '', '/chat/?model=test#composer');
+      chatWindow.document.querySelector('main').append('Loading recent chats');
+      chatWindow.dispatchEvent(new chatWindow.PageTransitionEvent('pageshow', { persisted: true }));
+      await tick();
+      check('navigating between empty homepage aliases keeps navigation deferred', !controller(chat));
+      chatWindow.history.pushState({}, '', '/c/22222222-2222-2222-2222-222222222222');
+      await tick();
+      check('leaving /chat for a real conversation starts the controller', controller(chat)?.host?.isConnected);
+      chat.remove();
+
+      const chatWithSlash = await home('', { url: '/chat/?temporary-chat=true' });
+      check('direct /chat/ navigation with a query also stays light', !controller(chatWithSlash));
+      const firstMessage = chatWithSlash.contentDocument.createElement('div');
+      firstMessage.dataset.messageAuthorRole = 'user';
+      chatWithSlash.contentDocument.querySelector('main').append(firstMessage);
+      await tick();
+      check('first message on /chat/ starts navigation without a URL change', controller(chatWithSlash)?.host?.isConnected);
+      chatWithSlash.remove();
+
+      const similar = await home('', { url: '/chat#fluent-startup-timing-extra' });
+      const similarReads = paintReads(similar);
+      await new Promise(resolve => setTimeout(resolve, 180));
+      check('partial diagnostic fragment does not arm the probe', similarReads() === 0);
+      similar.remove();
+
+      const timed = await home('<form role="search"><textarea placeholder="Ask ChatGPT"></textarea></form>' +
+        '<form><input type="email"></form><div class="ProseMirror" contenteditable="true"></div>',
+        { url: '/chat/?model=test#fluent-startup-timing' });
+      const td = timed.contentDocument;
+      const timingReads = paintReads(timed);
+      await new Promise(resolve => setTimeout(resolve, 1050));
+      check('explicit probe waits through unrelated search, sign-in and rich text controls',
+        timingReads() > 0 && !td.getElementById('fluent-startup-report'));
+      Object.defineProperty(td, 'hidden', { configurable: true, value: true });
+      td.dispatchEvent(new timed.contentWindow.Event('visibilitychange'));
+      delete td.hidden;
+      td.dispatchEvent(new timed.contentWindow.Event('visibilitychange'));
+      const editor = td.createElement('textarea');
+      editor.id = 'prompt-textarea';
+      editor.style.cssText = 'position:fixed;top:2px;left:2px;width:180px;height:40px';
+      editor.value = 'unaltered draft';
+      td.querySelector('main').append(editor);
+      const cover = td.createElement('div');
+      cover.style.cssText = 'position:fixed;inset:0;z-index:10;background:white';
+      td.body.append(cover);
+      await new Promise(resolve => setTimeout(resolve, 1050));
+      check('covered composer does not count as usable', !td.getElementById('fluent-startup-report'));
+      cover.remove();
+      const report = await waitForReport(timed);
+      check('visible usable native composer produces a timing-only report',
+        Boolean(report && /原生输入框首次可用\s+\d+\.\d+ 秒/.test(report.textContent) &&
+        report.textContent.includes('主文档首字节') && report.textContent.includes('HTML 接收完成') &&
+        report.textContent.includes('首次内容绘制') && !report.textContent.includes(editor.value)));
+      check('probe does not alter or focus the native editor', editor.value === 'unaltered draft' && td.activeElement !== editor);
+      check('background time is identified in the report', report?.textContent.includes('页面曾在后台'));
+      report?.querySelector('button').click();
+      check('diagnostic report can be dismissed', !td.getElementById('fluent-startup-report'));
+      timed.remove();
+
+      const anonymous = await home('<form><textarea placeholder="询问 ChatGPT"></textarea></form>', { url: '/#fluent-startup-timing' });
+      const guestEditor = anonymous.contentDocument.querySelector('form textarea');
+      guestEditor.style.cssText = 'position:fixed;top:2px;left:2px;width:200px;height:40px';
+      check('real anonymous prompt form can be measured without waiting for the rich editor', Boolean(await waitForReport(anonymous)));
+      anonymous.contentWindow.history.pushState({}, '', '/c/33333333-3333-3333-3333-333333333333');
+      await tick();
+      check('navigating into a conversation dismisses the homepage report', !anonymous.contentDocument.getElementById('fluent-startup-report'));
+      anonymous.remove();
+
+      const blocked = await home('<form id="challenge-form" style="min-height:2em"></form>', { url: '/#fluent-startup-timing' });
+      const perf = blocked.contentWindow.performance;
+      const now = perf.now.bind(perf);
+      perf.now = () => now() + 61000;
+      const timeoutReport = await waitForReport(blocked);
+      check('timeout identifies a challenge without presenting it as an editor',
+        Boolean(timeoutReport && timeoutReport.textContent.includes('检测到验证页面') &&
+        timeoutReport.textContent.includes('原生输入框首次可用　未记录')));
+      blocked.remove();
+
+      const historyPage = await home('', { priorConversation: true });
       historyPage.contentWindow.history.back();
       for (let i = 0; i < 15 && !controller(historyPage); i++) await tick();
       check('browser back to a conversation starts navigation before messages arrive', controller(historyPage)?.host?.isConnected);
