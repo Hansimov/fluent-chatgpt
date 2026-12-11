@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT 长对话性能优化、导航、搜索与归档
 // @namespace    local.chatgpt
-// @version      4.8.5
+// @version      4.8.6
 // @description  优化长对话渲染，提供 SPA 导航、生成图像画廊与按序原图 ZIP、全文搜索、安全全量加载，以及原始附件与 Artifacts 离线归档
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -15,7 +15,7 @@
 (() => {
     'use strict';
 
-    const SCRIPT_VERSION = '4.8.5';
+    const SCRIPT_VERSION = '4.8.6';
 
     // The bare /chat entry can stay on the site's legacy loading screen.
     // Keep deep links, fragments, embedded pages and other hosts untouched.
@@ -16272,10 +16272,25 @@
     function measureHomepageStartup() {
         const started = performance.now();
         let wasHidden = document.hidden;
+        let foregroundSince = document.hidden ? null : started;
+        let foregroundElapsed = 0;
         let editorAt = null;
         const listeners = new AbortController();
-        const interval = window.setInterval(sample, 100);
-        document.addEventListener('visibilitychange', () => { wasHidden ||= document.hidden; }, { signal: listeners.signal });
+        let interval = document.hidden ? 0 : window.setInterval(sample, 100);
+        document.addEventListener('visibilitychange', () => {
+            const now = performance.now();
+            if (document.hidden) {
+                wasHidden = true;
+                if (foregroundSince !== null) foregroundElapsed += now - foregroundSince;
+                foregroundSince = null;
+                window.clearInterval(interval);
+                interval = 0;
+            } else if (foregroundSince === null) {
+                foregroundSince = now;
+                interval = window.setInterval(sample, 100);
+                sample();
+            }
+        }, { signal: listeners.signal });
         window.addEventListener('pagehide', stop, { signal: listeners.signal });
 
         function stop() {
@@ -16292,14 +16307,19 @@
         function isUsableComposer(element) {
             if (element.closest('nav, aside, dialog, [role="dialog"], [role="search"], [inert], [aria-hidden="true"]')) return false;
             if (element.matches(':disabled, [aria-disabled="true"], [aria-readonly="true"]')) return false;
-            if (element instanceof HTMLTextAreaElement ? element.readOnly : !element.isContentEditable) return false;
+            const plainText = element instanceof HTMLTextAreaElement || (element instanceof HTMLInputElement && element.type === 'text');
+            if (plainText ? element.readOnly : !element.isContentEditable) return false;
             const form = element.closest('form');
             const identified = element.id === 'prompt-textarea' || element.getAttribute('name') === 'prompt-textarea' ||
                 element.closest('[data-testid="composer-text-input"], [data-testid="composer"]');
             // The anonymous form may precede the rich editor. A generic textarea or ProseMirror
             // elsewhere on the page is insufficient to identify the ChatGPT prompt.
-            if (!identified && !(form && (form.querySelector('[data-testid="send-button"]') ||
-                /^(?:ask chatgpt|message chatgpt|询问\s*chatgpt|詢問\s*chatgpt)$/i.test(element.getAttribute('placeholder')?.trim() || '')))) return false;
+            const promptLabel = /^(?:ask chatgpt|message chatgpt|询问\s*chatgpt|詢問\s*chatgpt)$/i;
+            const labelledComposer = ['aria-label', 'aria-placeholder', 'placeholder', 'data-placeholder'].some(
+                attribute => promptLabel.test(element.getAttribute(attribute)?.trim() || ''));
+            if (!identified && !(form && form.querySelector('[data-testid="send-button"]')) &&
+                !(labelledComposer && (form || element.closest('main, [role="main"]') ||
+                    element.matches('.ProseMirror, [role="textbox"]')))) return false;
             if (!hasRenderBox(element)) return false;
             const rect = element.getBoundingClientRect();
             const left = Math.max(0, rect.left), right = Math.min(innerWidth, rect.right);
@@ -16311,14 +16331,15 @@
         function sample() {
             if (!isHomepage()) { stop(); return; }
             const now = performance.now();
-            if (editorAt === null && !document.hidden) {
-                const candidates = document.querySelectorAll('textarea, [contenteditable]');
+            if (document.hidden || foregroundSince === null) return;
+            if (editorAt === null) {
+                const candidates = document.querySelectorAll('textarea, input[aria-label], [contenteditable]');
                 if (Array.from(candidates).some(isUsableComposer)) editorAt = now;
             }
             const paint = performance.getEntriesByName('first-contentful-paint', 'paint')[0]?.startTime;
             // Give Chrome time to publish FCP. Freeze its value before drawing our own UI.
             if (editorAt !== null && !paint && now - editorAt < 800) return;
-            if (editorAt === null && now - started < 60000) return;
+            if (editorAt === null && foregroundElapsed + now - foregroundSince < 60000) return;
             stop();
             if (!document.body) return;
 
@@ -16334,9 +16355,9 @@
                 const challenge = Array.from(document.querySelectorAll('#challenge-stage, #challenge-running, #cf-challenge-running, #challenge-form')).some(hasRenderBox);
                 const login = Array.from(document.querySelectorAll('form input[autocomplete="username"], form[action*="login" i] input[type="email"]')).some(hasRenderBox);
                 const state = challenge ? '检测到验证页面' : login ? '检测到登录表单' : '未识别到可用的原生输入框';
-                lines.push('60 秒超时：' + state);
+                lines.push('累计前台观察 60 秒超时：' + state);
             }
-            if (wasHidden) lines.push('页面曾在后台，本次包含后台等待。');
+            if (wasHidden) lines.push('页面曾在后台；耗时包含后台时间，首次前台观测可能晚于实际就绪。');
             lines.push('时间从导航开始计算；脚本在 ' + seconds(started) + ' 开始检查，采样间隔约 100 毫秒。');
             const host = document.createElement('aside');
             host.id = 'fluent-startup-report';
@@ -16368,7 +16389,158 @@
         sample();
     }
 
+    function measureSidebarHistory() {
+        const sidebar = 'aside, nav, [role="navigation"], #stage-slideover-sidebar';
+        const id = '[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}';
+        const chatPath = new RegExp('^/(?:g/[^/]+/)?c/(' + id + ')/?$', 'i');
+        const apiPath = new RegExp('^/(?:backend-api|__codex-api)/(conversation|conversations)(?:/(sidebar|' + id + ')(/messages)?)?/?$', 'i');
+        const listeners = new AbortController();
+        let observer, timer, host, summary, paint, firstRow, clickAt, clickedId, detail;
+        let firstList, firstPage, listCount = 0, pages = 0, details = 0;
+        let wasHidden = document.hidden;
+        const started = performance.now();
+        const seconds = n => Number.isFinite(n) && n >= 0 ? (n / 1000).toFixed(2) + ' 秒' : '未记录';
+        const duration = (from, to) => from > 0 && to >= from ? seconds(to - from) : '未记录';
+
+        function historyLinkId(link) {
+            if (!(link instanceof HTMLAnchorElement) || link.origin !== location.origin || !link.closest(sidebar)) return '';
+            return chatPath.exec(link.pathname)?.[1].toLowerCase() || '';
+        }
+
+        function visibleLink() {
+            for (const root of document.querySelectorAll(sidebar)) {
+                if (root.closest('[hidden], [inert], [aria-hidden="true"]')) continue;
+                for (const link of root.querySelectorAll('a[href*="/c/"]')) {
+                    if (!historyLinkId(link) || link.closest('[hidden], [inert], [aria-hidden="true"]')) continue;
+                    if (link.checkVisibility && !link.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+                    const r = link.getBoundingClientRect();
+                    if (r.width && r.height && r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth) return true;
+                }
+            }
+            return false;
+        }
+
+        function record(entry) {
+            if (!entry.name.startsWith(location.origin + '/backend-api/conversation') &&
+                !entry.name.startsWith(location.origin + '/__codex-api/conversation')) return;
+            const url = new URL(entry.name);
+            const match = apiPath.exec(url.pathname);
+            if (!match) return;
+            const [, collection, item, messages] = match;
+            const list = collection === 'conversations' && (!item || (item === 'sidebar' && !messages));
+            if (!list && (!item || item === 'sidebar')) return;
+            // A ResourceTiming entry contains the full URL. Keep numeric fields only.
+            const firstByte = entry.finalResponseHeadersStart || entry.responseStart;
+            const sample = { start: entry.startTime, request: entry.requestStart, firstByte, end: entry.responseEnd,
+                bytes: entry.encodedBodySize, status: entry.responseStatus, worker: entry.workerStart > 0,
+                cached: entry.deliveryType === 'cache' || (entry.transferSize === 0 && entry.encodedBodySize > 0) };
+            if (list) {
+                if (url.searchParams.get('is_archived') === 'true') return;
+                if (Number(url.searchParams.get('offset')) > 0 || url.searchParams.get('cursor') ||
+                    Number(url.searchParams.get('page')) > 1) {
+                    pages++;
+                    if (!firstPage || sample.start < firstPage.start) firstPage = sample;
+                } else {
+                    listCount++;
+                    if (!firstList || sample.start < firstList.start) firstList = sample;
+                }
+            } else {
+                details++;
+                const current = chatPath.exec(location.pathname);
+                if (clickAt != null && sample.start >= clickAt && item.toLowerCase() === clickedId &&
+                    current?.[1].toLowerCase() === clickedId &&
+                    (!detail || sample.start < detail.start)) detail = sample;
+            }
+        }
+
+        function describe(label, s) {
+            const meta = [];
+            if (s.status) meta.push('HTTP ' + s.status);
+            if (Number.isFinite(s.bytes)) meta.push('编码体积 ' + (s.bytes / 1024).toFixed(1) + ' KiB');
+            if (s.cached) meta.push('缓存迹象');
+            if (s.worker) meta.push('经过 Service Worker');
+            return label + '　发起 ' + seconds(s.start) + '，收完 ' + seconds(s.end) + '\n' +
+                '　发请求前 ' + duration(s.start, s.request) + '，等响应头 ' + duration(s.request, s.firstByte) +
+                '，接收响应体 ' + duration(s.firstByte, s.end) + (meta.length ? '\n　' + meta.join(' · ') : '');
+        }
+
+        function report(done) {
+            if (!document.body) return;
+            if (!host) {
+                host = document.createElement('aside');
+                host.id = 'fluent-history-report';
+                host.style.cssText = 'position:fixed;right:12px;top:12px;z-index:2147483647;max-width:calc(100vw - 24px)';
+                const shadow = host.attachShadow({ mode: 'open' });
+                const panel = document.createElement('div');
+                panel.style.cssText = 'padding:10px 14px;border:1px solid #87919c;border-radius:8px;background:#fff;color:#17212b;font:13px/1.5 system-ui;max-height:68vh;overflow:auto';
+                const title = document.createElement('strong');
+                title.textContent = '侧栏历史计时';
+                summary = document.createElement('div');
+                summary.style.whiteSpace = 'pre-line';
+                const close = document.createElement('button');
+                close.type = 'button';
+                close.textContent = '关闭';
+                close.addEventListener('click', dismiss, { once: true });
+                panel.append(title, summary, close);
+                shadow.append(panel);
+                document.body.append(host);
+            }
+            const lines = ['首次内容绘制 ' + seconds(paint) + '，首次观察到可见历史链接 ' + seconds(firstRow),
+                '已完成的匹配资源：列表 ' + listCount + '，含分页参数 ' + pages + '，详情或消息 ' + details];
+            if (firstList) {
+                lines.push(describe('最早发起的列表', firstList));
+                if (paint != null) lines.push(firstList.start >= paint
+                    ? '　首次绘制后 ' + seconds(firstList.start - paint) + ' 发起'
+                    : '　早于首次绘制 ' + seconds(paint - firstList.start) + ' 发起');
+                if (firstRow != null && firstRow < firstList.end) lines.push('　可见链接早于这份响应收完。');
+            }
+            if (firstPage) lines.push(describe('最早发起的分页', firstPage));
+            if (detail) lines.push(describe('上次点击后与当前会话匹配的详情或消息', detail),
+                '　点击至请求发起 ' + seconds(detail.start - clickAt));
+            else if (clickAt != null) lines.push('上次点击后未观察到与当前会话匹配的已完成详情。');
+            if (!observer) lines.push('资源计时不可用。');
+            if (wasHidden) lines.push('页面曾在后台，包含后台等待。');
+            lines.push(done ? '本次观察已结束。' : '可展开侧栏并点开一条历史；观察最多 2 分钟。');
+            const text = lines.join('\n');
+            if (text !== summary.textContent) summary.textContent = text;
+        }
+
+        function stop() {
+            observer?.disconnect();
+            window.clearInterval(timer);
+            listeners.abort();
+            clickedId = null;
+        }
+        function dismiss() { stop(); host?.remove(); }
+        function tick() {
+            if (!isHomepage() && !chatPath.test(location.pathname)) { dismiss(); return; }
+            const now = performance.now();
+            if (!host) paint = performance.getEntriesByName('first-contentful-paint', 'paint')[0]?.startTime;
+            if (firstRow == null && !document.hidden && visibleLink()) firstRow = now;
+            const done = now - started >= 120000;
+            if (paint != null || (firstRow != null && now - firstRow >= 800) || done) report(done);
+            if (done) stop();
+        }
+        try {
+            observer = new PerformanceObserver(batch => batch.getEntries().forEach(record));
+            observer.observe({ type: 'resource', buffered: true });
+        } catch { observer?.disconnect(); observer = null; }
+        document.addEventListener('visibilitychange', () => { wasHidden ||= document.hidden; }, { signal: listeners.signal });
+        document.addEventListener('click', event => {
+            if (event.button !== 0 || event.altKey || event.ctrlKey || event.shiftKey || event.metaKey) return;
+            const selected = historyLinkId(event.target.closest?.('a[href]'));
+            if (!selected) return;
+            clickAt = performance.now();
+            clickedId = selected;
+            detail = null;
+        }, { capture: true, signal: listeners.signal });
+        window.addEventListener('pagehide', dismiss, { signal: listeners.signal });
+        timer = window.setInterval(tick, 300);
+        tick();
+    }
+
     if (location.hash === '#fluent-startup-timing' && isHomepage()) measureHomepageStartup();
+    if (location.hash === '#fluent-history-timing' && isHomepage()) measureSidebarHistory();
     if (isHomepage()) {
         // 首页没有消息时只保留样式。首次回答也可能先于 /c/ 路由挂载（例如临时聊天）。
         const messages = `${TURN_SELECTOR}, ${NATIVE_MESSAGE_SELECTOR}, [data-content-search-unit-key$=":user"], [data-content-search-unit-key$=":assistant"], [data-conversation-role="user"], [data-conversation-role="assistant"], .sr-only`;
@@ -16397,6 +16569,8 @@
             if (!isHomepage()) { startAnswerToc(); return; }
             for (const record of records) {
                 const element = record.target instanceof Element ? record.target : record.target.parentElement;
+                // History rows hydrate inside an existing sidebar; they cannot contain main transcript turns.
+                if (element?.closest('nav, aside, button, [role="dialog"]')) continue;
                 if ((element?.matches(messages) && isMessage(element)) ||
                     (record.type === 'childList' && Array.from(record.addedNodes).some(containsMessage))) {
                     startAnswerToc();

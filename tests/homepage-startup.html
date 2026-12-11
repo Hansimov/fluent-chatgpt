@@ -7,7 +7,7 @@ if (window.name !== 'empty-home-fixture') {
     const checks = [];
     const check = (name, result) => checks.push({ name, pass: Boolean(result) });
     const controller = frame => frame.contentWindow.__cgptAnswerTocController;
-    async function home(markup = '', { priorConversation = false, url = '/?model=test#home' } = {}) {
+    async function home(markup = '', { priorConversation = false, url = '/?model=test#home', configure } = {}) {
       const frame = document.createElement('iframe');
       frame.name = 'empty-home-fixture';
       frame.src = '/homepage-startup.html';
@@ -24,6 +24,7 @@ if (window.name !== 'empty-home-fixture') {
       win.GM_addStyle = css => { const style = doc.createElement('style'); style.textContent = css; doc.head.append(style); };
       win.fetch = () => { throw new Error('Unexpected network request'); };
       doc.body.innerHTML = '<nav><span class="sr-only">ChatGPT said:</span></nav><main><textarea></textarea>' + markup + '</main>';
+      configure?.(win);
       const script = doc.createElement('script');
       script.src = '/fluent-chatgpt.user.js';
       const loaded = new Promise((resolve, reject) => { script.onload = resolve; script.onerror = reject; });
@@ -142,6 +143,23 @@ if (window.name !== 'empty-home-fixture') {
       check('navigating into a conversation dismisses the homepage report', !anonymous.contentDocument.getElementById('fluent-startup-report'));
       anonymous.remove();
 
+      const labelled = await home('<div class="ProseMirror" role="textbox" contenteditable="true" aria-label="询问 ChatGPT" style="position:fixed;top:4px;left:4px;width:160px;height:40px"></div>', {
+        url: '/#fluent-startup-timing',
+        configure(w) { Object.defineProperty(w.document, 'hidden', { configurable: true, value: true }); },
+      });
+      const lw = labelled.contentWindow;
+      const clock = lw.performance.now.bind(lw.performance);
+      lw.performance.now = () => clock() + 65000;
+      await new Promise(resolve => setTimeout(resolve, 175));
+      check('a minute in a background tab does not expire the foreground observation', !lw.document.getElementById('fluent-startup-report'));
+      delete lw.document.hidden;
+      lw.document.dispatchEvent(new lw.Event('visibilitychange'));
+      const labelledReport = await waitForReport(labelled);
+      check('foreground detects the labelled native ProseMirror without a form or element ID',
+        Boolean(labelledReport && /原生输入框首次可用\s+\d+\.\d+ 秒/.test(labelledReport.textContent) &&
+        labelledReport.textContent.includes('页面曾在后台')));
+      labelled.remove();
+
       const blocked = await home('<form id="challenge-form" style="min-height:2em"></form>', { url: '/#fluent-startup-timing' });
       const perf = blocked.contentWindow.performance;
       const now = perf.now.bind(perf);
@@ -151,6 +169,94 @@ if (window.name !== 'empty-home-fixture') {
         Boolean(timeoutReport && timeoutReport.textContent.includes('检测到验证页面') &&
         timeoutReport.textContent.includes('原生输入框首次可用　未记录')));
       blocked.remove();
+
+      let historyObservers = 0, feed, disconnected = false, buffered = false;
+      function instruments(w) {
+        w.PerformanceObserver = class {
+          constructor(callback) { historyObservers++; feed = entries => callback({ getEntries: () => entries }); }
+          observe(params) { buffered = params.type === 'resource' && params.buffered === true; }
+          disconnect() { disconnected = true; }
+        };
+        const original = w.performance.getEntriesByName.bind(w.performance);
+        w.performance.getEntriesByName = (name, type) => name === 'first-contentful-paint' ? [{ startTime: 200 }] : original(name, type);
+      }
+      const off = await home('', { url: '/#fluent-history-timing-extra', configure: instruments });
+      const od = off.contentDocument, ow = off.contentWindow;
+      ow.history.replaceState({}, '', '/#fluent-history-timing');
+      let scans = 0;
+      const selectAll = ow.Element.prototype.querySelectorAll;
+      ow.Element.prototype.querySelectorAll = function (...args) {
+        if (this.closest('nav')) scans++;
+        return selectAll.apply(this, args);
+      };
+      const menu = od.querySelector('nav');
+      for (let n = 0; n < 400; n++) {
+        const row = od.createElement('div');
+        row.innerHTML = '<a href="/c/fixture"><span class="sr-only">Menu</span></a>';
+        menu.append(row);
+      }
+      await tick();
+      check('ordinary sidebar hydration skips transcript scans in every row', scans === 0 && !controller(off));
+      check('history probe requires the exact fragment at document start', historyObservers === 0 && !od.getElementById('fluent-history-report'));
+      off.remove();
+
+      const historyProbe = await home('', { url: '/#fluent-history-timing', configure: instruments });
+      const hw = historyProbe.contentWindow, hd = historyProbe.contentDocument;
+      const reportText = () => hd.getElementById('fluent-history-report')?.shadowRoot?.textContent || '';
+      const chatId = '22222222-2222-2222-2222-222222222222';
+      const otherId = '33333333-3333-3333-3333-333333333333';
+      const link = hd.createElement('a');
+      link.href = '/c/' + chatId;
+      link.textContent = 'private-fixture-title';
+      link.hidden = true;
+      hd.querySelector('nav').append(link);
+      function sample(path, changes = {}) {
+        return { name: new URL(path, hw.location.origin).href, startTime: 400, requestStart: 500,
+          responseStart: 530, finalResponseHeadersStart: 800, responseEnd: 1000, encodedBodySize: 4096,
+          transferSize: 4200, responseStatus: 200, ...changes };
+      }
+      feed([sample('/backend-api/conversations?offset=0&test=private-fixture-query'),
+        sample('/__codex-api/conversations?offset=40', { deliveryType: 'cache', workerStart: 25 }),
+        sample('/backend-api/conversations/search'), sample('/backend-api/conversations/batch'),
+        sample('/backend-api/conversations?is_archived=true'), sample('https://elsewhere.invalid/backend-api/conversations'),
+        sample('/backend-api/conversation/init')]);
+      await new Promise(resolve => setTimeout(resolve, 350));
+      check('history probe filters scope, non-list endpoints and separates pages', buffered &&
+        reportText().includes('列表 1，含分页参数 1，详情或消息 0'));
+      check('list timings reflect dispatch, final response headers and body independently',
+        reportText().includes('发请求前 0.10 秒，等响应头 0.30 秒，接收响应体 0.20 秒') &&
+        reportText().includes('首次绘制后 0.20 秒 发起') && reportText().includes('4.0 KiB'));
+      check('cache and worker are labelled and a hidden sidebar link is not a visible row',
+        reportText().includes('缓存迹象') && reportText().includes('Service Worker') && reportText().includes('可见历史链接 未记录'));
+      link.hidden = false;
+      await new Promise(resolve => setTimeout(resolve, 350));
+      check('visible sidebar history link gets its own independent timestamp', /可见历史链接 \d+\.\d+ 秒/.test(reportText()));
+      link.addEventListener('click', e => e.preventDefault(), { once: true });
+      link.click();
+      hw.history.pushState({}, '', '/c/' + chatId);
+      const after = hw.performance.now() + 10;
+      feed([sample('/backend-api/conversation/' + otherId, { startTime: after, responseStatus: 503 }),
+        sample('/backend-api/conversations/' + chatId + '/messages?x=private-fixture-query', { startTime: after + 1,
+          requestStart: after + 2, finalResponseHeadersStart: after + 3, responseEnd: after + 4, responseStatus: 206 })]);
+      await new Promise(resolve => setTimeout(resolve, 350));
+      check('after a click only a detail matching the current route is associated', reportText().includes('详情或消息 2') &&
+        reportText().includes('点击至请求发起') && reportText().includes('HTTP 206') && !reportText().includes('HTTP 503'));
+      check('report does not contain history titles, conversation IDs, query strings or endpoints',
+        ![chatId, otherId, 'private-fixture', '/backend-api/'].some(s => reportText().includes(s)));
+      hd.getElementById('fluent-history-report').shadowRoot.querySelector('button').click();
+      check('closing history report removes it and disconnects resource observer', disconnected && !reportText());
+      historyProbe.remove();
+
+      const unknown = await home('', { url: '/#fluent-history-timing', configure: instruments });
+      disconnected = false;
+      const up = unknown.contentWindow.performance, realNow = up.now.bind(up);
+      up.now = () => realNow() + 121000;
+      await new Promise(resolve => setTimeout(resolve, 350));
+      const ut = unknown.contentDocument.getElementById('fluent-history-report')?.shadowRoot.textContent;
+      check('no matches or visible history ends as unobserved, not zero-duration',
+        disconnected && ut?.includes('列表 0，含分页参数 0，详情或消息 0') &&
+        ut.includes('可见历史链接 未记录') && ut.includes('本次观察已结束'));
+      unknown.remove();
 
       const historyPage = await home('', { priorConversation: true });
       historyPage.contentWindow.history.back();
