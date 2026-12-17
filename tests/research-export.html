@@ -107,6 +107,53 @@ document.addEventListener('DOMContentLoaded', async () => {
     const partialBody = c.buildConversationMarkdown([3], {assetPathMap:partial.tokenPathMap,urlPathMap:partial.urlPathMap});
     check('unavailable Library item keeps its original online link without borrowing another ZIP',
       partialBody.includes(library(4)) && !partialBody.includes('assets/q002'));
+
+    const token = '\ue200genui\ue202{"citation":{"refs":["A","B"]}}\ue201';
+    const chart = '\ue200genui\ue202{"chart":{}}\ue201';
+    const cited = message('cite','assistant',token + ' / ' + token + ' ' + chart, {
+      content_references: [
+        { type:'grouped_webpages', matched_text:token, start_idx:0, items:[{ title:'First | entry', url:source }] },
+        { type:'grouped_webpages', matched_text:token, start_idx:token.length+3, items:[{ title:'Second', url:csv }] },
+      ],
+    }, 'final');
+    const citationMd = c.getApiMessageExportMarkdown(cited, []);
+    check('identical GenUI citations resolve by position, including table-safe labels',
+      citationMd.includes('[First \\| entry](' + source + ')') && citationMd.includes('[Second](' + csv + ')') && !citationMd.includes(token));
+    check('non-citation GenUI tokens are left alone', citationMd.endsWith(chart));
+    equal('user text is untouched',c.getApiMessageExportMarkdown(message('user-cite','user',token),[]),token);
+    equal('unknown GenUI citations get a readable fallback',c.replaceApiCitationTokens(token,{}),'（引用来源信息不可用）');
+    const turn = { turn_exchange_id:'conversation-turn', working_turn_id:'generation' };
+    const input = (id,text,meta) => ({...message(id,'user',text,{...turn,...meta}), create_time:1735787045});
+    const shared = makeAnswer('shared',files[0],'sandbox:/workspace/scratch/one.py');
+    Object.assign(shared.metadata,turn);
+    shared.content.parts[0] += '\nShared final';
+    const sharedSnapshot = branch([input('first','Initial input'),thought,input('middle','Addendum'),
+      input('last','Last input',{attachments:[{id:'file_not_selected',name:'private.pdf'}]}),shared]);
+    c.clearConversationLabelCacheState();
+    c.conversationArchive.clear();
+    c.getConversationApiSnapshot = async () => sharedSnapshot;
+    const all = await c.loadConversationIndices([0], { includeAll:true,restore:false });
+    equal('shared answers are not reported as extraction failures',all.failed,[]);
+    equal('the manifest records where the shared answer is stored',c.buildExportUserMessageMetadata(all.indices).map(m=>m.sharedAnswerAt),[3,3,undefined]);
+    const sharedMd = c.buildConversationMarkdown(all.indices);
+    equal('all user timestamps are retained', (sharedMd.match(/发送时间/g)||[]).length, 3);
+    equal('the full export emits exactly one copy of a shared answer', (sharedMd.match(/Shared final/g)||[]).length,1);
+    equal('associated inputs point to the final answer', (sharedMd.match(/合并回答见问答 3/g)||[]).length,2);
+    check('HTML points to the right section',c.buildConversationHtml(all.indices).includes('href="#qa-3">合并回答'));
+    const selected = await c.loadConversationIndices([0,1], { restore:false });
+    const selectedMd = c.buildConversationMarkdown(selected.indices);
+    check('selected subset includes the answer but not unselected user content or uploads',
+      selectedMd.includes('Shared final') && selectedMd.includes('合并回答见问答 2') &&
+      !selectedMd.includes('Last input') && !selectedMd.includes('private.pdf'));
+    equal('subset includes only the shared answer file',c.getCanonicalArchiveAssetGroupsForIndices(selected.indices).map(g=>g.asset.fileId),[files[0].id]);
+    const firstOnly = await c.loadConversationIndices([0], {restore:false});
+    check('selecting the first input alone also includes its answer',
+      c.buildConversationMarkdown(firstOnly.indices).includes('Shared final'));
+    const independent = c.getConversationApiExportPairs(branch([input('separate','No answer',{working_turn_id:'other'}),input('next','Next'),shared]));
+    equal('different working turns cannot share answers',independent.get(0).sharedAnswerIndex,undefined);
+    const mismatched = {...shared,metadata:{...shared.metadata,turn_exchange_id:'another'}};
+    equal('the final message itself must belong to the same exchange',
+      c.getConversationApiExportPairs(branch([input('first','A'),input('last','B'),mismatched])).get(0).sharedAnswerIndex,undefined);
   } catch (error) { check('unexpected exception', false, error.stack || String(error)); }
   document.getElementById('result').textContent = JSON.stringify({ checks }, null, 2);
   document.documentElement.dataset.testCount = checks.length;

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT 长对话性能优化、导航、搜索与归档
 // @namespace    local.chatgpt
-// @version      4.8.11
+// @version      4.8.12
 // @description  优化长对话渲染，提供 SPA 导航、生成图像画廊与按序原图 ZIP、全文搜索、安全全量加载，以及原始附件与 Artifacts 离线归档
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -15,7 +15,7 @@
 (() => {
     'use strict';
 
-    const SCRIPT_VERSION = '4.8.11';
+    const SCRIPT_VERSION = '4.8.12';
     const historyTimingHash = '#fluent-history-timing';
     const isHomepage = () => {
         const path = location.pathname;
@@ -8433,6 +8433,7 @@
                     index: index + 1,
                     messageId: archive?.userIdentity?.replace(/^message:/, '') || null,
                     createdAt: this.normalizeMessageCreatedAt(archive?.userCreatedAt) || null,
+                    ...(Number.isInteger(archive?.sharedAnswerIndex) ? { sharedAnswerAt: archive.sharedAnswerIndex + 1 } : {}),
                 };
             });
         }
@@ -8454,13 +8455,50 @@
                     pair.assistants.push(message);
                 }
             }
+            // 一次生成中途追加的用户输入各有自己的消息 ID 和时间，最终回答只出现一次。
+            // 仅关联同一分支中连续、且两项标识都与最终回答一致的输入。
+            const sameExchange = (a, b) => {
+                const meta = a?.metadata;
+                return meta?.turn_exchange_id && meta.working_turn_id &&
+                    meta.turn_exchange_id === b?.metadata?.turn_exchange_id &&
+                    meta.working_turn_id === b?.metadata?.working_turn_id;
+            };
+            for (const [index, current] of pairs) {
+                if (!current.assistants.length || !current.assistants.every(m => sameExchange(current.user, m)) ||
+                    !current.assistants.some(m => this.getApiMessageExportText(m))) continue;
+                for (let previous = index - 1; previous >= 0; previous--) {
+                    const earlier = pairs.get(previous);
+                    if (earlier.assistants.length || !sameExchange(earlier.user, current.user)) break;
+                    earlier.sharedAnswerIndex = index;
+                }
+            }
             return pairs;
+        }
+
+        alignSelectedApiAnswers(indices, pairs, assetsByIndex) {
+            // 只选中了同组较早的输入时，把回答和回答附件放在选区内最后一条输入下。
+            // 不复制未选中的用户消息、上传文件，也不修改图库使用的快照。
+            const selected = new Set(indices);
+            const moved = new Map();
+            for (const index of [...indices].reverse()) {
+                const pair = pairs.get(index);
+                const target = pair?.sharedAnswerIndex;
+                if (!Number.isInteger(target) || selected.has(target)) continue;
+                if (moved.has(target)) {
+                    pair.sharedAnswerIndex = moved.get(target);
+                    continue;
+                }
+                moved.set(target, index);
+                delete pair.sharedAnswerIndex;
+                pair.assistants = pairs.get(target).assistants;
+                const answerAssets = (assetsByIndex.get(target) || []).filter(asset => asset.role !== 'user');
+                assetsByIndex.set(index, [...(assetsByIndex.get(index) || []), ...answerAssets]);
+            }
         }
 
         getApiMessageExportMarkdown(message, assets) {
             const parts = message?.content?.parts;
-            if (!Array.isArray(parts)) return this.getApiMessageExportText(message);
-            const markdown = parts.map((part) => {
+            const markdown = !Array.isArray(parts) ? this.getApiMessageExportText(message) : parts.map((part) => {
                 if (typeof part === 'string') return part;
                 if (part?.content_type === 'text') return part.text || '';
                 if (part?.content_type !== 'image_asset_pointer') return '';
@@ -8476,8 +8514,17 @@
 
         replaceApiCitationTokens(markdown, message) {
             const references = Array.isArray(message.metadata?.content_references) ? message.metadata.content_references : [];
-            return markdown.replace(/\ue200cite\ue202[^\ue201]*\ue201/g, (token) => {
-                const ref = references.find((item) => item.matched_text === token);
+            const byToken = new Map();
+            for (const ref of references) {
+                if (typeof ref?.matched_text !== 'string' || !ref.matched_text.startsWith('\ue200')) continue;
+                if (!byToken.has(ref.matched_text)) byToken.set(ref.matched_text, []);
+                byToken.get(ref.matched_text).push(ref);
+            }
+            return markdown.replace(/\ue200(cite|genui)\ue202([^\ue201]*)\ue201/g, (token, kind, payload, offset) => {
+                const matches = byToken.get(token) || [];
+                const ref = matches.find(item => item.start_idx === offset) || matches[0];
+                // genui 也用于非引用组件，不把图表、文件卡等改写成“来源不可用”。
+                if (kind === 'genui' && ref?.type !== 'grouped_webpages' && !/^\s*\{\s*"citation"\s*:/.test(payload)) return token;
                 const items = [...(Array.isArray(ref?.items) ? ref.items : []), ...(Array.isArray(ref?.fallback_items) ? ref.fallback_items : [])];
                 if (!items.length && typeof ref?.alt === 'string') {
                     items.push(...this.extractUrlLikeValues(ref.alt).map((url) => ({ url })));
@@ -8487,7 +8534,8 @@
                     try {
                         const url = new URL(item.url);
                         if (!/^https?:$/.test(url.protocol)) continue;
-                        const label = this.escapeMarkdownInline(item.title || item.attribution || url.hostname);
+                        const label = this.escapeMarkdownInline(item.title || item.attribution || url.hostname)
+                            .replace(/\s+/g, ' ').replace(/\|/g, '\\|');
                         links.set(url.href, `[${label}](${url.href.replace(/[()]/g, (ch) => ch === '(' ? '%28' : '%29')})`);
                     } catch { }
                 }
@@ -8530,13 +8578,17 @@
             if (!pair) return null;
             const assets = (snapshotAssets || this.conversationApiAssetsByIndex.get(logicalIndex) || []).map((asset) => ({ ...asset }));
             const assistantMarkdown = pair.assistants.map((message) => this.getApiMessageExportMarkdown(message, assets)).filter(Boolean).join('\n\n');
-            const answerUnavailableReason = !assistantMarkdown && !assets.some((asset) => asset.role === 'assistant')
+            const sharedAnswerIndex = pair.sharedAnswerIndex;
+            const shared = Number.isInteger(sharedAnswerIndex);
+            const answerUnavailableReason = !shared && !assistantMarkdown && !assets.some((asset) => asset.role === 'assistant')
                 ? '此轮暂无已完成的回答（用户输入和附件已保留）' : '';
             const userMarkdown = this.getApiMessageExportMarkdown(pair.user, assets);
             const userText = this.extractApiMessagePromptText(pair.user) || '[图片或附件]';
             const archive = {
                 logicalIndex, userText, userMarkdown: userMarkdown || userText,
-                assistantMarkdown: assistantMarkdown || (answerUnavailableReason ? `_${answerUnavailableReason}_` : '_此回答主要包含图片、文件或 Artifact。_'),
+                sharedAnswerIndex,
+                assistantMarkdown: shared ? `_合并回答见问答 ${sharedAnswerIndex + 1}。_` :
+                    assistantMarkdown || (answerUnavailableReason ? `_${answerUnavailableReason}_` : '_此回答主要包含图片、文件或 Artifact。_'),
                 answerUnavailableReason,
                 // 无需挂载页面即可保留原始 Markdown；HTML 后备按原文换行安全显示。
                 userHtml: '', assistantHtml: '', assets,
@@ -13301,6 +13353,7 @@
                                 if (identity?.startsWith('message:') && !byIdentity.has(identity) && apiPairs.has(index)) missingSelectedIdentities.add(index);
                             }
                             uniqueIndices = [...new Set(uniqueIndices.map((index) => byIdentity.get(requestedIdentities.get(index)) ?? index))].sort((a, b) => a - b);
+                            this.alignSelectedApiAnswers(uniqueIndices, apiPairs, apiAssetsByIndex);
                         }
                         this.conversationLoadProgress.total = uniqueIndices.length;
                     } else {
@@ -14008,11 +14061,18 @@
                 const userHtml = archive?.userHtml
                     ? this.rewriteArchiveHtmlFragment(archive.userHtml, archive, assetPathMap, urlPathMap)
                     : `<p>${this.escapeHtml(fallbackQuestion)}</p>`;
-                const assistantHtml = archive?.assistantHtml
-                    ? this.rewriteArchiveHtmlFragment(archive.assistantHtml, archive, assetPathMap, urlPathMap)
-                    : `<pre class="api-markdown">${this.escapeHtml(archive?.assistantMarkdown
+                let assistantHtml;
+                if (Number.isInteger(archive?.sharedAnswerIndex)) {
+                    const round = archive.sharedAnswerIndex + 1;
+                    assistantHtml = `<p><a href="#qa-${round}">合并回答见问答 ${round}</a></p>`;
+                } else if (archive?.assistantHtml) {
+                    assistantHtml = this.rewriteArchiveHtmlFragment(archive.assistantHtml, archive, assetPathMap, urlPathMap);
+                } else {
+                    const body = archive?.assistantMarkdown
                         ? this.replaceArchiveAssetTokens(archive.assistantMarkdown, archive, assetPathMap, urlPathMap)
-                        : this.conversationArchiveFailures.get(logicalIndex) || '未能加载回答内容')}</pre>`;
+                        : this.conversationArchiveFailures.get(logicalIndex) || '未能加载回答内容';
+                    assistantHtml = `<pre class="api-markdown">${this.escapeHtml(body)}</pre>`;
+                }
                 const assetHtml = archive ? this.buildArchiveAssetHtml(archive, assetPathMap, urlPathMap) : '';
                 const sentAt = this.formatMessageCreatedAt(archive?.userCreatedAt);
                 const timeHtml = sentAt ? `<p class="message-time">发送时间：<time datetime="${this.escapeHtml(this.normalizeMessageCreatedAt(archive.userCreatedAt))}">${this.escapeHtml(sentAt)}</time></p>` : '';
