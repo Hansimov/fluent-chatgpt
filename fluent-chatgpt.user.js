@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT 长对话性能优化、导航、搜索与归档
 // @namespace    local.chatgpt
-// @version      4.8.9
+// @version      4.8.10
 // @description  优化长对话渲染，提供 SPA 导航、生成图像画廊与按序原图 ZIP、全文搜索、安全全量加载，以及原始附件与 Artifacts 离线归档
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -15,7 +15,7 @@
 (() => {
     'use strict';
 
-    const SCRIPT_VERSION = '4.8.9';
+    const SCRIPT_VERSION = '4.8.10';
     const historyTimingHash = '#fluent-history-timing';
     const isHomepage = () => {
         const path = location.pathname;
@@ -401,6 +401,8 @@
        * Composer 的格式工具条使用 Radix 定位层：格式切换按钮 + 文本样式菜单，
        * 不依赖“加粗 / Bold”等翻译文本或构建哈希。
        * 不要粗暴隐藏所有 toolbar/popover（会误伤附件、模型选择和图片控件）。 */
+      /* 用户消息和回答共用的选区菜单会挂到正文之外，缩放时定位变换也会改变。 */
+      [data-selection-popup],
       [popover="manual"][style*="--targeted-action-selection"],
       .pointer-events-none.w-max:is(.fixed, .absolute)[style*="translateX(clamp("][style*="translateY(-100%)"]:has([role="presentation"].pointer-events-auto),
       [data-radix-popper-content-wrapper]:has([role="presentation"].pointer-events-auto.flex-wrap button[aria-pressed]):has([role="presentation"].pointer-events-auto.flex-wrap button[aria-haspopup="menu"]) {

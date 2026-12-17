@@ -12,6 +12,7 @@
 <script src="../fluent-chatgpt.user.js"></script>
 <body>
 <main>
+  <div data-message-author-role="user"><p id="question">我的问题也可以选中和复制。</p></div>
   <div data-message-author-role="assistant"><p id="answer">正文文字可以继续选中和复制。</p><button id="inline-ask">向 ChatGPT 提问</button></div>
   <div data-composer-body>
     <div id="composer" contenteditable="true" class="ProseMirror" data-composer-markdown>输入框文字可以继续选中和编辑。</div>
@@ -45,20 +46,28 @@
 <div id="image-toolbar" role="toolbar" data-image-preview-toolbar><button>下载图片</button></div>
 <div id="floating-tooltip" class="pointer-events-none w-max fixed" style="transform: translateX(clamp(-50px, 0%, calc(400px - 100%))) translateY(-100%);"><div role="tooltip" class="pointer-events-auto">普通工具提示</div></div>
 <div id="ordinary-presentation" class="pointer-events-none w-max fixed" style="transform: translateY(10px)"><div role="presentation" class="pointer-events-auto"><button>普通浮动按钮</button></div></div>
+<div class="pointer-events-none fixed z-floating-chat-annotation w-max" style="transform:translateX(clamp(-200px,0%, -100% + 300px)) translateY(max(-100%, -120px))">
+  <div data-selection-popup class="pointer-events-auto relative isolate w-fit max-w-full" id="selection-popup">
+    <div class="relative"><div role="presentation" class="pointer-events-auto flex w-fit max-w-full">
+      <button>询问 ChatGPT</button><button>在侧边聊天中提问</button><button>评论</button>
+    </div></div>
+  </div>
+</div>
+<div class="fixed z-floating-chat-annotation"><button id="comment-action">评论</button></div>
 <pre id="result">pending</pre>
 <script>
 document.addEventListener('DOMContentLoaded', () => {
   const checks = [];
   const check = (name, pass, details = '') => checks.push({ name, pass: Boolean(pass), details });
   try {
-    for (const id of ['answer-selection', 'editor-selection', 'editor-local-selection', 'zoomed-selection', 'legacy-selection', 'composer-format-popover']) {
+    for (const id of ['answer-selection', 'editor-selection', 'editor-local-selection', 'zoomed-selection', 'legacy-selection', 'composer-format-popover', 'selection-popup']) {
       const element = document.getElementById(id);
       if (element.hasAttribute('popover')) element.showPopover();
       check(`${id}: hidden without relying on localized button text`, getComputedStyle(element).display === 'none');
       check(`${id}: cannot receive accidental pointer clicks`, getComputedStyle(element).pointerEvents === 'none' && element.querySelector('button').getClientRects().length === 0);
     }
     document.getElementById('normal-popover').showPopover();
-    for (const id of ['inline-ask', 'attachment-toolbar', 'normal-popover', 'image-toolbar', 'floating-tooltip', 'ordinary-presentation', 'ordinary-radix-popover']) {
+    for (const id of ['inline-ask', 'attachment-toolbar', 'normal-popover', 'image-toolbar', 'floating-tooltip', 'ordinary-presentation', 'ordinary-radix-popover', 'comment-action']) {
       const element = document.getElementById(id);
       check(`${id}: unrelated controls remain visible`, getComputedStyle(element).display !== 'none' && element.getClientRects().length > 0);
     }
@@ -70,7 +79,7 @@ document.addEventListener('DOMContentLoaded', () => {
     formatDialog.setAttribute('aria-label', 'Format du texte');
     formatDialog.querySelectorAll('button').forEach((button, index) => button.setAttribute('aria-label', `其他语言 ${index}`));
     check('composer formatting suppression does not depend on UI language', getComputedStyle(formatDialog.parentElement).display === 'none');
-    for (const id of ['answer', 'composer']) {
+    for (const id of ['question', 'answer', 'composer']) {
       const element = document.getElementById(id);
       if (element.isContentEditable) element.focus();
       const selection = getSelection();
@@ -79,6 +88,13 @@ document.addEventListener('DOMContentLoaded', () => {
       selection.removeAllRanges();
       selection.addRange(range);
       document.dispatchEvent(new Event('selectionchange'));
+      const popup = document.getElementById('selection-popup').cloneNode(true);
+      popup.removeAttribute('id');
+      popup.removeAttribute('class');
+      document.body.append(popup);
+      check(id + ': all three popup buttons hidden after portal remount',
+        [...popup.querySelectorAll('button')].every(button => button.getClientRects().length === 0));
+      popup.remove();
       check(`${id}: selected text is preserved`, selection.toString() === element.textContent);
       const copy = new Event('copy', { bubbles: true, cancelable: true });
       element.dispatchEvent(copy);
