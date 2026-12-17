@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT 长对话性能优化、导航、搜索与归档
 // @namespace    local.chatgpt
-// @version      4.8.8
+// @version      4.8.9
 // @description  优化长对话渲染，提供 SPA 导航、生成图像画廊与按序原图 ZIP、全文搜索、安全全量加载，以及原始附件与 Artifacts 离线归档
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -15,7 +15,7 @@
 (() => {
     'use strict';
 
-    const SCRIPT_VERSION = '4.8.8';
+    const SCRIPT_VERSION = '4.8.9';
     const historyTimingHash = '#fluent-history-timing';
     const isHomepage = () => {
         const path = location.pathname;
@@ -67,6 +67,9 @@
     }
 
     const CONFIG = Object.freeze({
+        // 标签空闲时预热官网新版首页的公开脚本和样式。设为 false 可关闭。
+        warmHomepageAssets: true,
+
         // 单条回答本身非常长时再开启。默认关闭，兼容性更稳。
         optimizeBlocksInsideLongAnswers: false,
 
@@ -462,6 +465,154 @@
   `);
 
     GM_addStyle(css.join('\n'));
+
+    // Only follow fingerprinted startup links that the public homepage explicitly preloads.
+    // Parse the head as text so no third-party resources, images or scripts can run.
+    function homepageAssets(head) {
+        const paths = new Set();
+        const asset = /^\/cdn\/assets\/startup-v2\/optimized\/assets\/(?:manifest-[a-f0-9]{8}\.js|\d{1,8}\.[a-f0-9]{10}\.js|[a-f0-9]{12}\.css)$/;
+        for (const [tag] of head.matchAll(/<link\s[^<>]*>/gi)) {
+            const rel = tag.match(/\srel\s*=\s*["'](modulepreload|stylesheet)["']/i)?.[1]?.toLowerCase();
+            const path = tag.match(/\shref\s*=\s*["']([^"']+)["']/i)?.[1];
+            if (!rel || !path || !asset.test(path)) continue;
+            if ((rel === 'stylesheet') !== path.endsWith('.css')) continue;
+            paths.add(path);
+            if (paths.size === 40) break;
+        }
+        return paths;
+    }
+
+    async function warmHomepageAssets(signal) {
+        const options = { signal, credentials: 'omit', referrerPolicy: 'no-referrer',
+            mode: 'same-origin', redirect: 'error', priority: 'low' };
+        const origin = 'https://chatgpt.com';
+        const html = await fetch(origin + '/', { ...options, cache: 'no-store' });
+        if (html.status !== 200 || !/^text\/html\b/i.test(html.headers.get('content-type'))) {
+            await html.body?.cancel();
+            return;
+        }
+        let head = '';
+        const decoder = new TextDecoder();
+        const reader = html.body.getReader();
+        try {
+            let remaining = 65536;
+            while (remaining > 0 && !head.includes('</head>')) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                head += decoder.decode(value.subarray(0, remaining), { stream: true });
+                remaining -= value.byteLength;
+            }
+        } finally {
+            await reader.cancel();
+        }
+        const end = head.indexOf('</head>');
+        if (end < 0) return;
+
+        // One transfer at a time. Let Chrome reuse its HTTP cache and consume each
+        // response to EOF without retaining source code in userscript storage.
+        let budget = 32 * 1024 * 1024;
+        for (const path of homepageAssets(head.slice(0, end))) {
+            if (signal.aborted || !document.hidden || budget <= 0) return;
+            const response = await fetch(origin + path, { ...options, cache: 'force-cache' });
+            const mime = response.headers.get('content-type') || '';
+            const expected = path.endsWith('.css') ? /^text\/css\b/i : /^(?:text|application)\/javascript\b/i;
+            if (response.status !== 200 || !expected.test(mime)) {
+                await response.body?.cancel();
+                return;
+            }
+            const body = response.body.getReader();
+            while (true) {
+                const { done, value } = await body.read();
+                if (done) break;
+                budget -= value.byteLength;
+                if (budget < 0) {
+                    await body.cancel();
+                    return;
+                }
+            }
+        }
+    }
+
+    function scheduleHomepageWarmup() {
+        if (window.top !== window.self || location.origin !== 'https://chatgpt.com' ||
+            !navigator.locks || typeof BroadcastChannel !== 'function') return;
+        const warmupDelayMs = 120000;
+        const intervalMs = 2 * 60 * 60 * 1000;
+        const key = 'fluent:homepage-assets:v1';
+        let channel, timer, active;
+        const busy = () => !document.hidden || document.readyState !== 'complete' ||
+            !!document.querySelector('[data-testid="stop-button"]');
+        const announce = () => channel?.postMessage('busy');
+
+        async function check() {
+            let delay = warmupDelayMs;
+            try {
+                if (busy() || !navigator.onLine || navigator.connection?.saveData ||
+                    /2g/.test(navigator.connection?.effectiveType) || navigator.serviceWorker?.controller) return;
+                await navigator.locks.request(key, { ifAvailable: true }, async lock => {
+                    if (!lock || busy() || !channel) return;
+                    const previous = Number(localStorage.getItem(key));
+                    const elapsed = Date.now() - previous;
+                    if (elapsed >= 0 && elapsed < intervalMs) {
+                        delay = Math.max(warmupDelayMs, intervalMs - elapsed);
+                        return;
+                    }
+                    active = new AbortController();
+                    const { signal } = active;
+                    channel.postMessage('idle-check');
+                    await new Promise(resolve => setTimeout(resolve, 500));
+                    if (signal.aborted || busy()) return;
+                    localStorage.setItem(key, String(Date.now()));
+                    const timeout = setTimeout(() => active.abort(), 240000);
+                    try {
+                        await warmHomepageAssets(signal);
+                        delay = intervalMs;
+                    } finally {
+                        clearTimeout(timeout);
+                    }
+                });
+            } catch {
+                // A closed tab, blocked storage or a failed transfer can wait until the next idle check.
+            } finally {
+                active = null;
+                if (channel && document.hidden) timer = setTimeout(check, delay);
+            }
+        }
+
+        function visibilityChanged() {
+            clearTimeout(timer);
+            if (!document.hidden) {
+                active?.abort();
+                announce();
+            } else if (!active && channel && document.readyState === 'complete') {
+                timer = setTimeout(check, warmupDelayMs);
+            }
+        }
+        function start() {
+            if (channel) return;
+            try { channel = new BroadcastChannel(key); } catch { return; }
+            channel.onmessage = ({ data }) => {
+                if (data === 'busy') active?.abort();
+                if (data === 'idle-check' && busy()) announce();
+            };
+            // A new tab can spend minutes waiting for load. Yield the connection
+            // to its native requests as soon as this document starts.
+            if (document.readyState === 'complete') visibilityChanged();
+            else announce();
+        }
+        window.addEventListener('pagehide', () => {
+            clearTimeout(timer);
+            active?.abort();
+            channel?.close();
+            channel = null;
+        });
+        window.addEventListener('pageshow', start);
+        document.addEventListener('visibilitychange', visibilityChanged);
+        window.addEventListener('load', visibilityChanged, { once: true });
+        start();
+    }
+
+    if (CONFIG.warmHomepageAssets) scheduleHomepageWarmup();
 
     if (CONFIG.disableEditorSpellcheck) {
         const EDITOR_SELECTOR = [
