@@ -198,7 +198,6 @@ if (window.name !== 'empty-home-fixture') {
       }
       const off = await home('', { url: '/#fluent-history-timing-extra', configure: instruments });
       const od = off.contentDocument, ow = off.contentWindow;
-      ow.history.replaceState({}, '', '/#fluent-history-timing');
       let scans = 0;
       const selectAll = ow.Element.prototype.querySelectorAll;
       ow.Element.prototype.querySelectorAll = function (...args) {
@@ -213,8 +212,70 @@ if (window.name !== 'empty-home-fixture') {
       }
       await tick();
       check('ordinary sidebar hydration skips transcript scans in every row', scans === 0 && !controller(off));
-      check('history probe requires the exact fragment at document start', historyObservers === 0 && !od.getElementById('fluent-history-report'));
+      check('an ordinary visit with a lookalike fragment has no history observer or report', historyObservers === 0 && !od.getElementById('fluent-history-report'));
+      const priorRow = od.createElement('a');
+      priorRow.href = '/c/22222222-2222-2222-2222-222222222222';
+      priorRow.textContent = 'private-prior-row';
+      menu.prepend(priorRow);
+      ow.location.hash = 'fluent-history-timing';
+      await tick();
+      const lateReport = () => od.getElementById('fluent-history-report')?.shadowRoot;
+      check('a same-document marker starts one retrospective report without inventing prior row timings',
+        historyObservers === 1 && lateReport()?.textContent.includes('开始观察时已可见，首次出现时刻未知') &&
+        lateReport()?.textContent.includes('开始观察时已挂载，挂载时刻未知') &&
+        !lateReport()?.textContent.includes('private-prior-row') && !lateReport()?.textContent.includes('至首见采样'));
+      ow.history.replaceState({}, '', '/');
+      check('normalizing the marked homepage URL keeps the requested report', Boolean(lateReport()));
+      ow.history.replaceState({}, '', '/#fluent-history-timing');
+      check('reentering the marker while active keeps one observer', historyObservers === 1);
+      lateReport()?.querySelector('button').click();
+      ow.history.replaceState({}, '', '/#fluent-history-timing');
+      check('a dismissed report stays dismissed on the same marker', !lateReport() && historyObservers === 1);
+      ow.history.replaceState({}, '', '/#unrelated');
+      ow.history.replaceState({}, '', '/#fluent-history-timing');
+      check('deliberately re-entering after dismissal can start a new report', Boolean(lateReport()) && historyObservers === 2);
+      ow.location.hash = 'unrelated';
+      await tick();
+      check('leaving via an unrelated fragment dismisses the report', !lateReport());
       off.remove();
+
+      let nativePaint = null, waitingClock = 1000;
+      const loading = await home('', { url: '/#fluent-history-timing', configure(w) {
+        instruments(w);
+        w.performance.now = () => waitingClock;
+        w.performance.getEntriesByName = name => name === 'first-contentful-paint' && nativePaint ? [{ startTime: nativePaint }] : [];
+        const style = w.GM_addStyle;
+        w.GM_addStyle = css => { w.history.replaceState({}, '', '/'); style(css); };
+      } });
+      const waitingPanel = () => loading.contentDocument.getElementById('fluent-history-report')?.shadowRoot.textContent;
+      check('an explicit marker captured at entry survives URL normalization during startup', !waitingPanel() && !loading.contentWindow.location.hash);
+      waitingClock += 1600;
+      await new Promise(resolve => setTimeout(resolve, 350));
+      check('a foreground opt-in waiting page reports before FCP or a visible history row',
+        waitingPanel()?.includes('报告显示前未记录到首次内容绘制') && waitingPanel()?.includes('可见历史链接 未记录'));
+      nativePaint = waitingClock + 100;
+      await new Promise(resolve => setTimeout(resolve, 350));
+      check('a paint following insertion of the diagnostic panel never becomes the site FCP', waitingPanel()?.includes('首次内容绘制 未记录'));
+      loading.remove();
+
+      let bodyClock = 500, detachedBody;
+      const noBody = await home('', { url: '/#fluent-history-timing', configure(w) {
+        instruments(w);
+        w.performance.now = () => bodyClock;
+        detachedBody = w.document.body;
+        detachedBody.remove();
+      } });
+      bodyClock += 301000;
+      await new Promise(resolve => setTimeout(resolve, 350));
+      const bodyDoc = noBody.contentDocument;
+      check('a streaming page without a body has nowhere to insert its report', !bodyDoc.body && !bodyDoc.getElementById('fluent-history-report'));
+      bodyDoc.documentElement.append(detachedBody);
+      await tick();
+      check('a late body can display the finished report after the sampling deadline',
+        bodyDoc.getElementById('fluent-history-report')?.shadowRoot.textContent.includes('本次观察已结束'));
+      noBody.contentWindow.history.replaceState({}, '', '/settings');
+      check('leaving a timed-out diagnostic on SPA navigation removes its panel', !bodyDoc.getElementById('fluent-history-report'));
+      noBody.remove();
 
       let historyClock = 1000;
       const historyProbe = await home('', { url: '/#fluent-history-timing', configure(w) {
@@ -222,7 +283,9 @@ if (window.name !== 'empty-home-fixture') {
         w.performance.now = () => historyClock;
         const getEntries = w.performance.getEntriesByType.bind(w.performance);
         w.performance.getEntriesByType = type => type === 'navigation' ?
-          [{ responseStart: 90, responseEnd: 480, domContentLoadedEventEnd: 850 }] : getEntries(type);
+          [{ requestStart: 30, responseStart: 90, finalResponseHeadersStart: 120, responseEnd: 480, domContentLoadedEventEnd: 850,
+             serverTiming: [{ name: 'edge', duration: 8.25, description: 'private-debug' },
+                            { name: 'page_load_auth', duration: 2 }, { name: 'private-stage', duration: 99 }] }] : getEntries(type);
       } });
       const hw = historyProbe.contentWindow, hd = historyProbe.contentDocument;
       const reportText = () => hd.getElementById('fluent-history-report')?.shadowRoot?.textContent || '';
@@ -242,10 +305,14 @@ if (window.name !== 'empty-home-fixture') {
         sample('/__codex-api/conversations?offset=40', { deliveryType: 'cache', workerStart: 25 }),
         sample('/backend-api/conversations/search'), sample('/backend-api/conversations/batch'),
         sample('/backend-api/conversations?is_archived=true'), sample('https://elsewhere.invalid/backend-api/conversations'),
-        sample('/backend-api/conversation/init')]);
+        sample('/backend-api/conversation/init'),
+        sample('/backend-api/gizmos/private-fixture-gizmo/sidebar?limit=10', { startTime: 880, responseEnd: 1100 }),
+        sample('/backend-api/gizmos/private-fixture-gizmo/sidebar/other', { startTime: 10 })]);
       await new Promise(resolve => setTimeout(resolve, 350));
       check('history probe filters scope, non-list endpoints and separates pages', buffered &&
         reportText().includes('列表 1，含分页参数 1，详情或消息 0'));
+      check('the observed gizmo sidebar route stays distinct from conversation list and init',
+        reportText().includes('侧栏资源（Gizmos）　发起 0.88 秒，收完 1.10 秒'));
       check('list timings reflect dispatch, final response headers and body independently',
         reportText().includes('发请求前 0.10 秒，等响应头 0.30 秒，接收响应体 0.20 秒') &&
         reportText().includes('首次绘制后 0.20 秒 发起') && reportText().includes('4.0 KiB'));
@@ -254,6 +321,10 @@ if (window.name !== 'empty-home-fixture') {
       check('document and mounted times are independent of row visibility',
         reportText().includes('主文档首字节 0.09 秒，HTML 收完 0.48 秒，DOMContentLoaded 完成 0.85 秒') &&
         reportText().includes('首次检测到已挂载 1.00 秒'));
+      check('navigation request, final headers and body are separate; only public server metric names and durations appear',
+        reportText().includes('导航至发请求 0.03 秒，等待最终响应头 0.09 秒，响应头至 HTML 收完 0.36 秒') &&
+        reportText().includes('edge 8.25 ms') && reportText().includes('page_load_auth 2.00 ms') &&
+        !reportText().includes('private-debug') && !reportText().includes('private-stage'));
       historyClock = 1400;
       Object.defineProperty(hd, 'hidden', { configurable: true, value: true });
       hd.dispatchEvent(new hw.Event('visibilitychange'));
@@ -296,7 +367,10 @@ if (window.name !== 'empty-home-fixture') {
       const unknown = await home('', { url: '/#fluent-history-timing', configure: instruments });
       disconnected = false;
       const up = unknown.contentWindow.performance, realNow = up.now.bind(up);
-      up.now = () => realNow() + 121000;
+      up.now = () => realNow() + 201000;
+      await new Promise(resolve => setTimeout(resolve, 350));
+      check('the sidebar observer still runs on a three-minute cold start', !disconnected);
+      up.now = () => realNow() + 301000;
       await new Promise(resolve => setTimeout(resolve, 350));
       const ut = unknown.contentDocument.getElementById('fluent-history-report')?.shadowRoot.textContent;
       check('no matches or visible history ends as unobserved, not zero-duration',

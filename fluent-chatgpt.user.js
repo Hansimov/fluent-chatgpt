@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT 长对话性能优化、导航、搜索与归档
 // @namespace    local.chatgpt
-// @version      4.8.7
+// @version      4.8.8
 // @description  优化长对话渲染，提供 SPA 导航、生成图像画廊与按序原图 ZIP、全文搜索、安全全量加载，以及原始附件与 Artifacts 离线归档
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -15,7 +15,14 @@
 (() => {
     'use strict';
 
-    const SCRIPT_VERSION = '4.8.7';
+    const SCRIPT_VERSION = '4.8.8';
+    const historyTimingHash = '#fluent-history-timing';
+    const isHomepage = () => {
+        const path = location.pathname;
+        return path === '/' || path === '/chat' || path === '/chat/';
+    };
+    const wantsHistoryTiming = () => location.hash === historyTimingHash && isHomepage();
+    const initialHistoryTiming = wantsHistoryTiming();
 
     // The bare /chat entry can stay on the site's legacy loading screen.
     // Keep deep links, fragments, embedded pages and other hosts untouched.
@@ -16270,11 +16277,6 @@
         controller.start();
     };
 
-    const isHomepage = () => {
-        const path = location.pathname;
-        return path === '/' || path === '/chat' || path === '/chat/';
-    };
-
     function measureHomepageStartup() {
         const started = performance.now();
         let wasHidden = document.hidden;
@@ -16395,18 +16397,20 @@
         sample();
     }
 
-    function measureSidebarHistory() {
+    function measureSidebarHistory(late, onDismiss) {
         const sidebar = 'aside, nav, [role="navigation"], #stage-slideover-sidebar';
         const id = '[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}';
         const chatPath = new RegExp('^/(?:g/[^/]+/)?c/(' + id + ')/?$', 'i');
         const apiPath = new RegExp('^/(?:backend-api|__codex-api)/(conversation|conversations)(?:/(sidebar|' + id + ')(/messages)?)?/?$', 'i');
-        const listeners = new AbortController();
+        const listeners = new AbortController(), lifetime = new AbortController();
         let observer, timer, host, summary, paint, firstMounted, lastUnseen, firstRow, clickAt, clickedId, detail;
-        let firstList, firstPage, listCount = 0, pages = 0, details = 0;
+        let firstList, firstPage, firstGizmoSidebar, listCount = 0, pages = 0, details = 0;
+        let sampled = false, mountedAtStart = false, initialVisibility = '';
         let wasHidden = document.hidden;
         const started = performance.now();
         let lastVisibilityAt = started, lastHidden = document.hidden, visibleMs = 0, visibleAtRow;
         const startupGroups = new Map();
+        const serverMetricNames = ['page_load_auth', 'page_load_statsig', 'page_load_bootstrap', 'page_load_ssr_shell', 'edge', 'cf_rtt'];
         const seconds = n => Number.isFinite(n) && n >= 0 ? (n / 1000).toFixed(2) + ' 秒' : '未记录';
         const duration = (from, to) => from > 0 && to >= from ? seconds(to - from) : '未记录';
 
@@ -16419,12 +16423,15 @@
             if (firstRow != null || (document.hidden && firstMounted != null)) return;
             for (const link of document.querySelectorAll(`:is(${sidebar}) a[href*="/c/"]`)) {
                 if (!historyLinkId(link)) continue;
+                if (!sampled) mountedAtStart = true;
                 firstMounted ??= now;
                 if (document.hidden) break;
                 if (link.closest('[hidden], [inert], [aria-hidden="true"]')) continue;
                 if (link.checkVisibility && !link.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
                 const r = link.getBoundingClientRect();
                 if (r.width && r.height && r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth) {
+                    if (!sampled) initialVisibility = '开始观察时已可见，首次出现时刻未知';
+                    else if (lastUnseen == null) initialVisibility = '首次前台采样时已可见，首次出现时刻未知';
                     firstRow = now;
                     visibleAtRow = visibleMs + (lastHidden ? 0 : now - lastVisibilityAt);
                     return;
@@ -16435,7 +16442,7 @@
 
         function recordStartup(group, entry, cached) {
             const { startTime, responseEnd } = entry;
-            if (!(responseEnd > 0 && startTime >= 0 && startTime <= responseEnd) ||
+            if (initialVisibility || !(responseEnd > 0 && startTime >= 0 && startTime <= responseEnd) ||
                 (firstRow != null && startTime > firstRow)) return;
             const stats = startupGroups.get(group) || { total: 0, cached: 0, first: startTime, before: 0, across: 0, lastAcross: 0 };
             stats.total++;
@@ -16457,8 +16464,9 @@
             }
             const url = new URL(entry.name);
             const match = apiPath.exec(url.pathname);
+            const gizmoSidebar = /^\/backend-api\/gizmos\/[^/]+\/sidebar\/?$/.test(url.pathname);
             const cached = entry.deliveryType === 'cache' || (entry.transferSize === 0 && entry.encodedBodySize > 0);
-            if (!match) {
+            if (!match && !gizmoSidebar) {
                 const path = url.pathname;
                 if (path.startsWith('/cdn/assets/') && /\.m?js$/i.test(path)) recordStartup('同源脚本', entry, cached);
                 else if (path.startsWith('/cdn/assets/') && /\.css$/i.test(path)) recordStartup('同源样式', entry, cached);
@@ -16466,14 +16474,18 @@
                 else if (/^\/(?:backend-api|__codex-api)\//.test(path)) recordStartup('其他同源 API', entry, cached);
                 return;
             }
-            const [, collection, item, messages] = match;
-            const list = collection === 'conversations' && (!item || (item === 'sidebar' && !messages));
-            if (!list && (!item || item === 'sidebar')) return;
             // A ResourceTiming entry contains the full URL. Keep numeric fields only.
             const firstByte = entry.finalResponseHeadersStart || entry.responseStart;
             const sample = { start: entry.startTime, request: entry.requestStart, firstByte, end: entry.responseEnd,
                 bytes: entry.encodedBodySize, status: entry.responseStatus, worker: entry.workerStart > 0,
                 cached };
+            if (gizmoSidebar) {
+                if (!firstGizmoSidebar || sample.start < firstGizmoSidebar.start) firstGizmoSidebar = sample;
+                return;
+            }
+            const [, collection, item, messages] = match;
+            const list = collection === 'conversations' && (!item || (item === 'sidebar' && !messages));
+            if (!list && (!item || item === 'sidebar')) return;
             if (list) {
                 if (url.searchParams.get('is_archived') === 'true') return;
                 if (Number(url.searchParams.get('offset')) > 0 || url.searchParams.get('cursor') ||
@@ -16525,22 +16537,38 @@
                 shadow.append(panel);
                 document.body.append(host);
             }
-            const lines = ['首次内容绘制 ' + seconds(paint) + '，首次观察到可见历史链接 ' + seconds(firstRow),
-                '首次检测到已挂载 ' + seconds(firstMounted) + '，上次前台未见 ' + seconds(lastUnseen),
+            const lines = ['首次内容绘制 ' + seconds(paint) + '，' + (initialVisibility || '首次观察到可见历史链接 ' + seconds(firstRow)),
+                (mountedAtStart ? '开始观察时已挂载，挂载时刻未知' : '首次检测到已挂载 ' + seconds(firstMounted)) +
+                    '，上次前台未见 ' + seconds(lastUnseen),
                 '已完成的匹配资源：列表 ' + listCount + '，含分页参数 ' + pages + '，详情或消息 ' + details];
+            if (late) lines.push('同一标签页中途开启；已完成的网络请求只回看浏览器仍保留的计时。');
+            if (paint == null) lines.push('报告显示前未记录到首次内容绘制，后续绘制不计入该项。');
             const nav = performance.getEntriesByType('navigation')[0];
             lines.push('主文档首字节 ' + seconds(nav?.responseStart || undefined) + '，HTML 收完 ' +
                 seconds(nav?.responseEnd || undefined) + '，DOMContentLoaded 完成 ' + seconds(nav?.domContentLoadedEventEnd || undefined));
-            if (firstRow != null) {
+            const headersAt = nav?.finalResponseHeadersStart || nav?.responseStart;
+            lines.push('主文档分段：导航至发请求 ' + seconds(nav?.requestStart > 0 ? nav.requestStart - (nav.startTime || 0) : undefined) +
+                (nav?.finalResponseHeadersStart > 0 ? '，等待最终响应头 ' : '，等待首个可计时响应头 ') + duration(nav?.requestStart, headersAt) +
+                '，响应头至 HTML 收完 ' + duration(headersAt, nav?.responseEnd));
+            const serverMetrics = [];
+            for (const name of serverMetricNames) {
+                const item = nav?.serverTiming?.find(entry => entry.name === name);
+                if (Number.isFinite(item?.duration) && item.duration >= 0) serverMetrics.push(name + ' ' + item.duration.toFixed(2) + ' ms');
+            }
+            if (serverMetrics.length) lines.push('站方计时：' + serverMetrics.join('，') + '。字段可能重叠，只覆盖站方披露的阶段。');
+            if (!listCount) lines.push('未观察到已完成的匹配列表；请求可能仍在进行，也可能使用了其他接口或已有数据。');
+            if (firstRow != null && !initialVisibility) {
                 lines.push('脚本从 ' + seconds(started) + ' 开始观察，至首见采样：前台 ' + seconds(visibleAtRow) +
                     '，后台 ' + seconds(Math.max(0, firstRow - started - visibleAtRow)) + '。');
             }
-            for (const [name, stats] of startupGroups) {
-                lines.push(name + '：' + stats.total + ' 项（缓存迹象 ' + stats.cached + '），最早发起 ' + seconds(stats.first) +
-                    '，' + (firstRow == null ? '目前' : '首见采样前') + '最晚收完 ' + seconds(stats.before || undefined) +
-                    (firstRow == null ? '' : '，跨首见采样 ' + stats.across + (stats.across ? ' 项，最晚收完 ' + seconds(stats.lastAcross) : ' 项')));
+            if (!initialVisibility) {
+                for (const [name, stats] of startupGroups) {
+                    lines.push(name + '：' + stats.total + ' 项（缓存迹象 ' + stats.cached + '），最早发起 ' + seconds(stats.first) +
+                        '，' + (firstRow == null ? '目前' : '首见采样前') + '最晚收完 ' + seconds(stats.before || undefined) +
+                        (firstRow == null ? '' : '，跨首见采样 ' + stats.across + (stats.across ? ' 项，最晚收完 ' + seconds(stats.lastAcross) : ' 项')));
+                }
+                lines.push('资源分组仅计首见采样时或之前发起、已观察到完成的请求；时间重叠不能证明阻塞。');
             }
-            lines.push('资源分组仅计首见采样时或之前发起、已观察到完成的请求；时间重叠不能证明阻塞。');
             if (firstList) {
                 lines.push(describe('最早发起的列表', firstList));
                 if (paint != null) lines.push(firstList.start >= paint
@@ -16548,13 +16576,14 @@
                     : '　早于首次绘制 ' + seconds(paint - firstList.start) + ' 发起');
                 if (firstRow != null && firstRow < firstList.end) lines.push('　可见链接早于这份响应收完。');
             }
+            if (firstGizmoSidebar) lines.push(describe('侧栏资源（Gizmos）', firstGizmoSidebar));
             if (firstPage) lines.push(describe('最早发起的分页', firstPage));
             if (detail) lines.push(describe('上次点击后与当前会话匹配的详情或消息', detail),
                 '　点击至请求发起 ' + seconds(detail.start - clickAt));
             else if (clickAt != null) lines.push('上次点击后未观察到与当前会话匹配的已完成详情。');
             if (!observer) lines.push('资源计时不可用。');
             if (wasHidden) lines.push('页面曾在后台，包含后台等待。');
-            lines.push(done ? '本次观察已结束。' : '可展开侧栏并点开一条历史；观察最多 2 分钟。');
+            lines.push(done ? '本次观察已结束。' : '可展开侧栏并点开一条历史，观察最多 5 分钟。');
             const text = lines.join('\n');
             if (text !== summary.textContent) summary.textContent = text;
         }
@@ -16565,15 +16594,31 @@
             listeners.abort();
             clickedId = null;
         }
-        function dismiss() { stop(); host?.remove(); }
+        function dismiss() { stop(); lifetime.abort(); host?.remove(); onDismiss(); }
+        function leaveTrackedPage() {
+            if (!isHomepage() && !chatPath.test(location.pathname)) dismiss();
+        }
         function tick() {
             if (!isHomepage() && !chatPath.test(location.pathname)) { dismiss(); return; }
             const now = performance.now();
             if (!host) paint = performance.getEntriesByName('first-contentful-paint', 'paint')[0]?.startTime;
             observeRows(now);
-            const done = now - started >= 120000;
-            if (paint != null || (firstRow != null && now - firstRow >= 800) || done) report(done);
-            if (done) stop();
+            sampled = true;
+            const done = now - started >= 300000;
+            // Freeze paint before our panel can produce the first visible content.
+            if (paint != null || (!document.hidden && (late || now - started >= 1500)) || done) report(done);
+            if (done) {
+                stop();
+                if (!document.body) {
+                    // Streaming HTML may still have no body after the sampling deadline.
+                    // Only wait for a place to display the finished report.
+                    const pending = new MutationObserver(() => {
+                        if (document.body) { pending.disconnect(); report(true); }
+                    });
+                    pending.observe(document, { childList: true, subtree: true });
+                    lifetime.signal.addEventListener('abort', () => pending.disconnect(), { once: true });
+                }
+            }
         }
         try {
             observer = new PerformanceObserver(batch => batch.getEntries().forEach(record));
@@ -16595,13 +16640,31 @@
             clickedId = selected;
             detail = null;
         }, { capture: true, signal: listeners.signal });
-        window.addEventListener('pagehide', dismiss, { signal: listeners.signal });
+        window.addEventListener('pagehide', dismiss, { signal: lifetime.signal });
+        window.navigation?.addEventListener('currententrychange', leaveTrackedPage, { signal: lifetime.signal });
         timer = window.setInterval(tick, 300);
         tick();
+        return dismiss;
     }
 
     if (location.hash === '#fluent-startup-timing' && isHomepage()) measureHomepageStartup();
-    if (location.hash === '#fluent-history-timing' && isHomepage()) measureSidebarHistory();
+    let historyMarkerSeen = wantsHistoryTiming(), dismissHistory = null;
+    const openHistoryTiming = late => {
+        dismissHistory = measureSidebarHistory(late, () => { dismissHistory = null; });
+    };
+    if ((initialHistoryTiming || historyMarkerSeen) && isHomepage()) openHistoryTiming(false);
+    function syncHistoryTiming(event) {
+        const marked = wantsHistoryTiming();
+        if (marked && !historyMarkerSeen && !dismissHistory) openHistoryTiming(true);
+        // A router may normalize the initial URL with replaceState. Keep that explicit
+        // report, and retain it when following a history link to measure its detail.
+        if (!marked && historyMarkerSeen && isHomepage() && (location.hash || event.navigationType !== 'replace')) {
+            dismissHistory?.();
+        }
+        historyMarkerSeen = marked;
+    }
+    window.addEventListener('hashchange', syncHistoryTiming);
+    window.navigation?.addEventListener('currententrychange', syncHistoryTiming);
     if (isHomepage()) {
         // 首页没有消息时只保留样式。首次回答也可能先于 /c/ 路由挂载（例如临时聊天）。
         const outsideTranscript = 'nav, aside, [role="navigation"], #stage-slideover-sidebar, button, [role="dialog"]';
