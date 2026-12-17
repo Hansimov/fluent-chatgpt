@@ -87,6 +87,10 @@ node tests/run-asset-warmup-tests.cjs
 node tests/run-background-timing-tests.cjs
 ```
 
+## 后台导出（4.8.13）
+
+导出仍会请求一次最新会话。拿到完整正文时，Markdown 复用该批次已解析的附件数据，跳过逐条网页查找和固定等待。旧页面的 DOM 后备继续等待挂载。选中离线 HTML 时仍抓取已挂载消息的排版。`research-export.html` 用 120 轮合成问答检查请求、附件解析和逐条等待的次数，也检查最后一条处理中取消导出的情况。
+
 ## 新版引用和合并回答（4.8.12）
 
 导出时，新版 GenUI 网页引用与原有 cite 引用都会转为普通 Markdown 链接。连续追加输入时，只有相邻用户消息与最终回答的 `turn_exchange_id` 和 `working_turn_id` 都一致，才将这些消息关联到同一条回答。每条输入保留编号和发送时间。回答正文只保存一次，前面的输入标注回答所在的编号，清单中对应 `userMessages[].sharedAnswerAt`。选中导出时，合并回答和回答附件随最后一条选中的输入保存，未选中的其他用户消息和上传文件不跟随导出。

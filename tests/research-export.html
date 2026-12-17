@@ -154,6 +154,47 @@ document.addEventListener('DOMContentLoaded', async () => {
     const mismatched = {...shared,metadata:{...shared.metadata,turn_exchange_id:'another'}};
     equal('the final message itself must belong to the same exchange',
       c.getConversationApiExportPairs(branch([input('first','A'),input('last','B'),mismatched])).get(0).sharedAnswerIndex,undefined);
+
+    // Browser timers in background tabs can be delayed by seconds or minutes.
+    // Verify the absence of the fixed DOM wait without a wall-clock threshold.
+    c.clearConversationLabelCacheState();
+    c.conversationArchive.clear();
+    const many = branch(Array.from({length:120}, (_,i) => [
+      message('user-'+i,'user','Prompt '+i), message('answer-'+i,'assistant','Answer '+i,{},'final'),
+    ]).flat());
+    let scans=0, delays=0, builds=0, requests=0, restored=0;
+    c.config = {...c.config, conversationLoadStepDelayMs:55};
+    c.resolveConversationPair = () => { scans++; return null; };
+    c.waitForDelay = async ms => { if (ms === 55) delays++; };
+    c.restoreConversationReturnPoint = async () => { restored++; };
+    const build = c.buildConversationApiAssetMap.bind(c);
+    c.buildConversationApiAssetMap = s => { builds++; return build(s); };
+    c.getConversationApiSnapshot = async () => {
+      requests++;
+      c.conversationApiSnapshot = many;
+      c.conversationApiSnapshotId = c.getCurrentConversationId();
+      c.conversationApiAssetsByIndex = c.buildConversationApiAssetMap(many);
+      return many;
+    };
+    c.getOfficialNavButtons = () => [];
+    const fast = await c.loadConversationIndices([0], {includeAll:true,mode:'export'});
+    equal('entire long conversation captured',fast.loaded.length,120);
+    equal('one fresh snapshot and one asset inventory per batch',[requests,builds],[1,1]);
+    equal('API Markdown avoids per-question DOM lookups and fixed delays',[scans,delays,restored],[0,0,0]);
+    c.exportIncludeHtml = true;
+    await c.loadConversationIndices([0], {mode:'zip-export'});
+    equal('ZIP still reads the mounted layout when HTML was requested',scans,1);
+    c.exportIncludeHtml = false;
+    await c.loadConversationIndices([0], {mode:'zip-export'});
+    equal('Markdown-only ZIP skips optional HTML capture',scans,1);
+    const load = c.loadSingleConversation.bind(c);
+    c.loadSingleConversation = async (...args) => {
+      const value = await load(...args);
+      if (args[0] === 0) c.cancelConversationArchiveLoad();
+      return value;
+    };
+    const cancelled = await c.loadConversationIndices([0], {mode:'export'});
+    check('cancelling the final API item cannot falsely finish the batch',cancelled.aborted && cancelled.error.name==='AbortError');
   } catch (error) { check('unexpected exception', false, error.stack || String(error)); }
   document.getElementById('result').textContent = JSON.stringify({ checks }, null, 2);
   document.documentElement.dataset.testCount = checks.length;

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT 长对话性能优化、导航、搜索与归档
 // @namespace    local.chatgpt
-// @version      4.8.12
+// @version      4.8.13
 // @description  优化长对话渲染，提供 SPA 导航、生成图像画廊与按序原图 ZIP、全文搜索、安全全量加载，以及原始附件与 Artifacts 离线归档
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -15,7 +15,7 @@
 (() => {
     'use strict';
 
-    const SCRIPT_VERSION = '4.8.12';
+    const SCRIPT_VERSION = '4.8.13';
     const historyTimingHash = '#fluent-history-timing';
     const isHomepage = () => {
         const path = location.pathname;
@@ -8574,7 +8574,7 @@
             }
         }
 
-        captureApiConversationPair(logicalIndex, pair, snapshotAssets = null) {
+        captureApiConversationPair(logicalIndex, pair, snapshotAssets = null, captureHtml = true) {
             if (!pair) return null;
             const assets = (snapshotAssets || this.conversationApiAssetsByIndex.get(logicalIndex) || []).map((asset) => ({ ...asset }));
             const assistantMarkdown = pair.assistants.map((message) => this.getApiMessageExportMarkdown(message, assets)).filter(Boolean).join('\n\n');
@@ -8598,7 +8598,7 @@
                 captureSource: 'api', capturedAt: new Date().toISOString(),
             };
             try {
-                const domPair = this.resolveConversationPair(logicalIndex);
+                const domPair = captureHtml && pair.assistants.length === 1 ? this.resolveConversationPair(logicalIndex) : null;
                 if (domPair?.record.identity === archive.userIdentity && pair.assistants.length === 1 &&
                     this.getConversationRecordIdentity(domPair.assistantElement) === `message:${pair.assistants[0].id}`) {
                     // 正文已在 DOM 中时保留排版；消息 ID 不符时不能拿另一轮/另一分支的 HTML 凑数。
@@ -13279,7 +13279,7 @@
         async loadSingleConversation(logicalIndex, signal, options = {}) {
             if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
             if (options.apiPair) {
-                const archive = this.captureApiConversationPair(logicalIndex, options.apiPair, options.apiAssets);
+                const archive = this.captureApiConversationPair(logicalIndex, options.apiPair, options.apiAssets, options.captureHtml);
                 if (archive) return archive;
                 this.conversationArchive.delete(logicalIndex);
             }
@@ -13339,7 +13339,11 @@
                 try {
                     const snapshot = await this.prepareConversationExportSnapshot(signal);
                     const apiPairs = this.getConversationApiExportPairs(snapshot);
-                    const apiAssetsByIndex = this.buildConversationApiAssetMap(snapshot);
+                    // getConversationApiSnapshot 已解析过这份快照。保留批次自己的索引，
+                    // 后续导航更新和选中导出的合并回答都不能改写另一方的映射。
+                    const apiAssetsByIndex = snapshot && snapshot === this.conversationApiSnapshot
+                        ? new Map(this.conversationApiAssetsByIndex) : this.buildConversationApiAssetMap(snapshot);
+                    const captureHtml = options.mode !== 'export' && (options.mode !== 'zip-export' || this.exportIncludeHtml);
                     const missingSelectedIdentities = new Set();
                     if (apiPairs.size) {
                         if (options.includeAll) {
@@ -13363,6 +13367,7 @@
                         this.conversationExportDomCaptureInProgress = true;
                         await this.waitForOfficialConversationButtonsStable(signal);
                     }
+                    let lastYield = performance.now();
                     for (const logicalIndex of uniqueIndices) {
                         if (signal.aborted || runId !== this.conversationLoadRunId || requestEpoch !== this.routeEpoch) {
                             throw new DOMException('Aborted', 'AbortError');
@@ -13373,6 +13378,7 @@
                             archive = await this.loadSingleConversation(logicalIndex, signal, {
                                 apiPair: apiPairs.get(logicalIndex),
                                 apiAssets: apiAssetsByIndex.get(logicalIndex) || [],
+                                captureHtml,
                                 allowInteractiveProbe: false,
                                 sourceMode: this.conversationLoadMode,
                             });
@@ -13385,9 +13391,19 @@
                         else failed.push(logicalIndex);
                         this.conversationLoadProgress.completed += 1;
                         this.conversationLoadProgress.failed = failed.length;
-                        this.updateConversationArchiveUi();
-                        await this.waitForDelay(this.config.conversationLoadStepDelayMs, signal);
+                        // DOM 后备需要等待挂载。API 已取得完整正文，后台标签逐条 setTimeout
+                        // 会被浏览器限速，只在批次较长时让出主线程处理交互和取消。
+                        if (!apiPairs.has(logicalIndex)) {
+                            this.updateConversationArchiveUi();
+                            await this.waitForDelay(this.config.conversationLoadStepDelayMs, signal);
+                        } else if (performance.now() - lastYield >= 24) {
+                            this.updateConversationArchiveUi();
+                            if (window.scheduler?.yield) await window.scheduler.yield();
+                            else await this.waitForDelay(0, signal);
+                            lastYield = performance.now();
+                        }
                     }
+                    signal.throwIfAborted();
                     return { loaded, failed, indices: uniqueIndices, aborted: false };
                 } catch (error) {
                     if (error?.name !== 'AbortError') {
@@ -13395,7 +13411,7 @@
                     }
                     return { loaded, failed, aborted: true, error };
                 } finally {
-                    if (options.restore !== false && !this.deferredExportNavigation && initialJumpToken === this.conversationJumpToken && runId === this.conversationLoadRunId && requestEpoch === this.routeEpoch && this.getOfficialNavButtons().length) {
+                    if (this.conversationExportDomCaptureInProgress && options.restore !== false && !this.deferredExportNavigation && initialJumpToken === this.conversationJumpToken && runId === this.conversationLoadRunId && requestEpoch === this.routeEpoch && this.getOfficialNavButtons().length) {
                         await this.restoreConversationReturnPoint(returnPoint, null).catch(() => { });
                     }
                     const quarantineStats = downloadQuarantine?.restore?.() || null;
