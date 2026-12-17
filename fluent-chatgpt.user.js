@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT 长对话性能优化、导航、搜索与归档
 // @namespace    local.chatgpt
-// @version      4.8.10
+// @version      4.8.11
 // @description  优化长对话渲染，提供 SPA 导航、生成图像画廊与按序原图 ZIP、全文搜索、安全全量加载，以及原始附件与 Artifacts 离线归档
 // @match        https://chatgpt.com/*
 // @match        https://chat.openai.com/*
@@ -15,7 +15,7 @@
 (() => {
     'use strict';
 
-    const SCRIPT_VERSION = '4.8.10';
+    const SCRIPT_VERSION = '4.8.11';
     const historyTimingHash = '#fluent-history-timing';
     const isHomepage = () => {
         const path = location.pathname;
@@ -856,6 +856,7 @@
             this.exportIncludeMarkdownInput = null;
             this.exportIncludeHtmlInput = null;
             this.exportIncludeAssetsInput = null;
+            this.exportLinkedFilesInput = null;
             this.conversationArchiveStatus = null;
             this.conversationSelectionStatus = null;
             this.countLabel = null;
@@ -1002,6 +1003,7 @@
             this.exportIncludeHtml = this.config.conversationZipIncludeHtmlByDefault !== false;
             if (!this.exportIncludeMarkdown && !this.exportIncludeHtml) this.exportIncludeMarkdown = true;
             this.exportIncludeAssets = this.config.conversationZipIncludeAssetsByDefault !== false;
+            this.exportLinkedFiles = false;
 
             this.mainElement = null;
             this.mainObserver = null;
@@ -1406,6 +1408,7 @@
                   <label class="export-option"><input id="export-include-markdown" type="checkbox" ${this.exportIncludeMarkdown ? 'checked' : ''}/>Markdown</label>
                   <label class="export-option"><input id="export-include-html" type="checkbox" ${this.exportIncludeHtml ? 'checked' : ''}/>离线 HTML</label>
                   <label class="export-option"><input id="export-include-assets" type="checkbox" ${this.exportIncludeAssets ? 'checked' : ''}/>图片和附件</label>
+                  <label class="export-option" title="额外下载正文中直接链接的第三方文件（如 PDF、CSV），不下载搜索结果列表"><input id="export-linked-files" type="checkbox" ${this.exportLinkedFiles ? 'checked' : ''}/>外链文件</label>
                 </fieldset>
                 <div class="conversation-tool-row export-button-grid">
                   <button id="conversation-export-selected" class="tool-button" type="button" title="勾选图片和附件时保存 Markdown + assets 目录；不支持目录写入时下载 Markdown 附件 ZIP">选中 MD</button>
@@ -3064,6 +3067,7 @@
             this.exportIncludeMarkdownInput = shadow.getElementById('export-include-markdown');
             this.exportIncludeHtmlInput = shadow.getElementById('export-include-html');
             this.exportIncludeAssetsInput = shadow.getElementById('export-include-assets');
+            this.exportLinkedFilesInput = shadow.getElementById('export-linked-files');
             this.conversationArchiveStatus = shadow.getElementById('conversation-archive-status');
             this.conversationSelectionStatus = shadow.getElementById('conversation-selection-status');
             this.countLabel = shadow.getElementById('count-label');
@@ -3297,6 +3301,7 @@
                 this.exportIncludeMarkdown = Boolean(this.exportIncludeMarkdownInput?.checked);
                 this.exportIncludeHtml = Boolean(this.exportIncludeHtmlInput?.checked);
                 this.exportIncludeAssets = Boolean(this.exportIncludeAssetsInput?.checked);
+                this.exportLinkedFiles = Boolean(this.exportLinkedFilesInput?.checked);
                 if (!this.exportIncludeMarkdown && !this.exportIncludeHtml) {
                     this.exportIncludeMarkdown = true;
                     if (this.exportIncludeMarkdownInput) this.exportIncludeMarkdownInput.checked = true;
@@ -3306,6 +3311,7 @@
             this.exportIncludeMarkdownInput?.addEventListener('change', syncExportOptions);
             this.exportIncludeHtmlInput?.addEventListener('change', syncExportOptions);
             this.exportIncludeAssetsInput?.addEventListener('change', syncExportOptions);
+            this.exportLinkedFilesInput?.addEventListener('change', syncExportOptions);
 
             this.exportList?.addEventListener('change', (event) => {
                 const checkbox = event.target instanceof Element
@@ -7943,6 +7949,7 @@
             ]) {
                 if (input) input.disabled = busy;
             }
+            if (this.exportLinkedFilesInput) this.exportLinkedFilesInput.disabled = busy || !this.exportIncludeAssets;
             if (this.viewExportCount) {
                 this.viewExportCount.textContent = total ? `${loaded}/${total}` : '0';
             }
@@ -8557,11 +8564,32 @@
             return archive;
         }
 
+        isExternalArchiveUrl(value) {
+            if (!/^(?:https?:)?\/\//i.test(value)) return false;
+            try {
+                const url = new URL(value, location.href);
+                return url.origin !== location.origin &&
+                    !/^(?:chatgpt\.com|chat\.openai\.com|(?:[a-z0-9-]+\.)*oaiusercontent\.com)$/i.test(url.hostname);
+            } catch { return true; }
+        }
+
+        isLinkedArchiveFile(url) {
+            return /\.(?:pdf|docx?|xlsx?|pptx?|zip|csv|txt|png|jpe?g|gif|webp)(?:$|[?#])/i.test(url);
+        }
+
+        getLibraryLinkId(value) {
+            if (!/^(?:https?:\/\/[^/]+)?\/library\/?\?/i.test(value) || this.isExternalArchiveUrl(value)) return '';
+            try {
+                return new URL(value, location.href).searchParams.get('file_id') || '';
+            } catch { return ''; }
+        }
+
         extractFileIdFromValue(value, keyHint = '') {
             const raw = String(value || '').trim();
             if (!raw) return '';
             // Library 引用不是 files/download 的文件 ID，也不能成为第二份附件。
-            if (/^libfile[-_]/i.test(raw) || /library[_-]?file[_-]?id/i.test(keyHint)) return '';
+            if (/^(?:libfile[-_]|sandbox:)/i.test(raw) || /library[_-]?file[_-]?id/i.test(keyHint) ||
+                this.isExternalArchiveUrl(raw) || this.getLibraryLinkId(raw)) return '';
             const decoded = (() => {
                 try { return decodeURIComponent(raw); } catch { return raw; }
             })();
@@ -8596,7 +8624,8 @@
 
         extractArtifactIdFromValue(value, keyHint = '') {
             const raw = String(value || '').trim();
-            if (!raw) return '';
+            // 站外 /documents/report.pdf、/canvas/... 是站点路径，不能拿去请求会话 API。
+            if (!raw || /^sandbox:/i.test(raw) || this.isExternalArchiveUrl(raw)) return '';
             const pointer = /^(?:artifact|canvas|canmore|textdoc|document):\/\/(.+)$/i.exec(raw)?.[1];
             if (pointer) {
                 const clean = pointer.split(/[?#]/)[0];
@@ -9018,6 +9047,9 @@
         collectApiAssetsFromMessage(message, logicalIndex, apiPromptText = '') {
             if (!message || logicalIndex < 0) return [];
             const role = String(message.author?.role || 'assistant');
+            // 搜索过程里的网页、缩略图和站点图标不是最终回答中的附件。
+            if (/^(?:thoughts|reasoning|reasoning_recap)$/i.test(message.content?.content_type) ||
+                message.channel === 'analysis') return [];
             const messageSignal = [
                 message.author?.name, message.recipient, message.content?.content_type,
                 message.metadata?.tool_name, message.metadata?.tool, message.metadata?.name,
@@ -9032,7 +9064,7 @@
                 fileId = '', fileIds = [], originalFileId = '', artifactId = '', url = '', alternateUrls = [], originalUrls = [], previewUrls = [],
                 filename = '', originalFilename = '', label = '', mimeType = '', originalMimeType = '', expectedSize = 0,
                 kind = '', image = false, generatedImage = false, imageTitle = '', width = 0, height = 0,
-                blob = null, sourcePath = '', signal = '', captureMethod = 'conversation-api',
+                blob = null, sourcePath = '', signal = '', captureMethod = 'conversation-api', libraryFileId = '',
             } = {}) => {
                 const normalizedUrl = this.normalizeAssetCandidateUrl(url || sourcePath);
                 const fileIdCandidates = [...new Set([
@@ -9072,6 +9104,8 @@
                 const finalKind = kind || this.getAssetKindFromHints({ mimeType, filename: inferredName, signal: label, image });
                 if (seen.has(dedupe)) {
                     const existing = seen.get(dedupe);
+                    if (libraryFileId) existing.libraryFileId = libraryFileId;
+                    if (captureMethod !== 'markdown-external-file') existing.presentation = '';
                     if (!existing.sourceUrl && normalizedUrl) existing.sourceUrl = normalizedUrl;
                     existing.alternateUrls = [...new Set([
                         ...(existing.alternateUrls || []),
@@ -9116,6 +9150,8 @@
                 const safeIdPart = String(resolvedFileId || resolvedArtifactId || sequence).replace(/[^a-z0-9_.-]+/gi, '-').slice(0, 64);
                 const asset = {
                     id: `q${String(logicalIndex + 1).padStart(3, '0')}-${role}-api-${safeIdPart || sequence}`,
+                    presentation: captureMethod === 'markdown-external-file' ? 'external-link' : '',
+                    libraryFileId,
                     logicalIndex,
                     role,
                     kind: finalKind,
@@ -9158,8 +9194,8 @@
                 if (/(?:^|[.\s])safe[_-]?urls?(?:$|[.\s])/i.test(keySignal)) return;
                 const preciseFileField = /(?:^|[.\s_-])(?:original|source|upload)?[_-]?(?:file|attachment|asset)[_-]?(?:id|key|pointer)(?:$|[.\s_-])/i.test(keySignal);
                 const preciseArtifactField = /(?:^|[.\s_-])(?:artifact|canvas|canmore|textdoc|document)[_-]?(?:id|key|pointer)(?:$|[.\s_-])/i.test(keySignal);
-                const internalFilePointer = /^(?:file-service|sediment):\/\//i.test(raw) || /\/backend-api\/(?:files?|file)\//i.test(raw);
-                const internalArtifactPointer = /^(?:artifact|canvas|canmore|textdoc|document):\/\//i.test(raw) || /\/backend-api\/(?:artifacts?|canvas|canmore|textdocs?|documents?)\//i.test(raw);
+                const internalFilePointer = /^(?:file-service|sediment):\/\//i.test(raw) || /^\/backend-api\/files?\//i.test(raw);
+                const internalArtifactPointer = /^(?:artifact|canvas|canmore|textdoc|document):\/\//i.test(raw) || /^\/backend-api\/(?:artifacts?|canvas|canmore|textdocs?|documents?)\//i.test(raw);
                 // 不再从普通回答文本或普通元数据字符串中抓取任意 file-xxxx / artifact-xxxx。
                 // 只有明确的 ID 字段或内部资源指针才允许产生裸 ID 资源。
                 const fileId = (preciseFileField || internalFilePointer) ? this.extractFileIdFromValue(raw, keyHint) : '';
@@ -9180,16 +9216,27 @@
                     });
                 }
                 if (urls.length) {
+                    const freeFormContent = /^content\b.*\bparts\b/i.test(keySignal);
+                    // 一次扫描正文。普通外链保留在原文里，不能把 /download 网页当成文件。
+                    const linkedFiles = new Map();
+                    if (freeFormContent && (role === 'user' || (role === 'assistant' &&
+                        !message.metadata?.is_visually_hidden_from_conversation && (!message.channel || message.channel === 'final') &&
+                        (!message.recipient || message.recipient === 'all')))) {
+                        for (const match of raw.matchAll(/(!?)\[[^\]\n]*\]\(([^)]+)\)/g)) {
+                            const url = match[2].replace(/^<|>$/g, '');
+                            if (match[1]) linkedFiles.set(url, 'image');
+                            else if (!linkedFiles.has(url) && this.isLinkedArchiveFile(url)) linkedFiles.set(url, 'file');
+                        }
+                    }
                     for (const foundUrl of urls) {
-                        const freeFormContent = /\bcontent\b.*(?:^|[.\s])parts(?:$|[.\s])/i.test(keySignal) || /(?:^|[.\s])content\.parts(?:$|[.\s])/i.test(keySignal) || /^content parts/i.test(keySignal);
-                        const ordinaryPublicUrl = /^https?:/i.test(foundUrl) &&
-                            !/(?:\/backend-api\/(?:files?|file|artifacts?|canvas|canmore|textdocs?|documents?)\/|oaiusercontent|oaistatic|\/download(?:[/?#]|$)|[?&](?:download|response-content-disposition)=)/i.test(foundUrl);
-                        if (freeFormContent && ordinaryPublicUrl) {
-                            // 只接受正文明确的 Markdown 图片/文件链接，普通网站链接不是附件。
-                            const links = [...raw.matchAll(/(!?)\[[^\]\n]*\]\(([^)]+)\)/g)];
-                            const explicitLink = links.some((match) => match[2].replace(/^<|>$/g, '') === foundUrl &&
-                                (match[1] || /\.(?:pdf|docx?|xlsx?|pptx?|zip|csv|txt|png|jpe?g|gif|webp)(?:$|[?#])/i.test(foundUrl)));
-                            if (!explicitLink) continue;
+                        if (freeFormContent && this.isExternalArchiveUrl(foundUrl)) {
+                            const linked = linkedFiles.get(foundUrl);
+                            if (linked) add({
+                                url: foundUrl, image: linked === 'image', kind: linked,
+                                filename: this.getAssetFilenameHint({ url: foundUrl }, sequence + 1),
+                                captureMethod: linked === 'image' ? 'markdown-image' : 'markdown-external-file',
+                            });
+                            continue;
                         }
                         if (!this.isLikelyDownloadableAssetReference({
                             url: foundUrl,
@@ -9311,6 +9358,11 @@
             for (const [collectionName, collection] of explicitCollections) {
                 for (const item of Array.isArray(collection) ? collection : []) {
                     if (!item || typeof item !== 'object') continue;
+                    if (/^(?:grouped_webpages|sources_footnote|web_search_source)$/i.test(item.type || '')) continue;
+                    // 新版回答中的文件以 type=file、id=file_… 记录。
+                    // library_file_id 只用于正文中的 /library 链接，不能用它请求下载。
+                    const referenceFileId = collectionName === 'content_references' && item.type === 'file' &&
+                        typeof item.id === 'string' && /^file[-_][a-z0-9_-]{6,}$/i.test(item.id) ? item.id : '';
                     const metadata = item.metadata && typeof item.metadata === 'object' ? item.metadata : {};
                     const signal = `${collectionName} ${item.type || ''} ${item.kind || ''} ${item.content_type || ''}`;
                     const generatedImage = this.isImageGenerationMessage(message, item) || /generated[_ -]?images?/i.test(signal);
@@ -9320,6 +9372,7 @@
                     const payload = this.inferArtifactPayload(item, signal, `${collectionName}-${sequence + 1}`) ||
                         this.inferArtifactPayload(metadata, signal, `${collectionName}-${sequence + 1}`);
                     const explicitFileEvidence = Boolean(
+                        referenceFileId ||
                         item.file_id || item.fileId || item.original_file_id || item.originalFileId || item.source_file_id ||
                         item.sourceFileId || item.upload_id || item.uploadId || item.asset_pointer || item.download_url ||
                         item.downloadUrl || item.signed_url || item.signedUrl || item.original_url || item.originalUrl ||
@@ -9336,7 +9389,7 @@
                     // 普通网页 citation / 搜索来源即使 URL 以 .pdf/.png 结尾，也不是 ChatGPT 对话附件。
                     // 只有它明确携带 file_id、sandbox/download 字段或内联 Artifact 内容时才纳入。
                     if (publicReferenceCollection && !explicitFileEvidence && !payload) continue;
-                    const rawGenericFileId = /^(?:attachments|files|generated_files|assets)$/.test(collectionName) ? String(item.id || '') : '';
+                    const rawGenericFileId = referenceFileId || (/^(?:attachments|files|generated_files|assets)$/.test(collectionName) ? String(item.id || '') : '');
                     const genericFileId = rawGenericFileId && (
                         /^file[-_][a-z0-9_-]{6,}$/i.test(rawGenericFileId) || explicitFileEvidence || concreteFileMetadata
                     ) ? rawGenericFileId : '';
@@ -9359,6 +9412,7 @@
                             item.file_url || item.fileUrl || item.content_url || metadata.download_url || metadata.downloadUrl || metadata.original_url || metadata.file_url ||
                             item.url || item.href || item.src || metadata.url || '',
                         alternateUrls: [item.asset_pointer, item.sandbox_path, item.path, metadata.asset_pointer, metadata.sandbox_path].filter(Boolean),
+                        libraryFileId: item.library_file_id || metadata.library_file_id,
                         originalUrls: [item.download_url, item.downloadUrl, item.signed_url, item.signedUrl, item.original_url, item.originalUrl,
                         item.file_url, item.fileUrl, metadata.download_url, metadata.downloadUrl, metadata.signed_url, metadata.original_url, metadata.file_url].filter(Boolean),
                         previewUrls: [item.preview_url, item.previewUrl, item.thumbnail_url, item.thumbnailUrl, item.url, item.href, item.src,
@@ -9368,7 +9422,7 @@
                         label: imageTitle || item.title || item.name || item.file_name || metadata.title || '附件',
                         mimeType: item.mime_type || item.content_type || item.media_type || metadata.mime_type || metadata.content_type || payload?.mimeType || '',
                         originalMimeType: item.mime_type || item.media_type || metadata.mime_type || metadata.media_type || '',
-                        expectedSize: Number(item.size || item.byte_size || item.bytes || item.content_length || metadata.size || metadata.byte_size || metadata.bytes || 0) || 0,
+                        expectedSize: Number(item.file_size_bytes || item.size || item.byte_size || item.bytes || item.content_length || metadata.size || metadata.byte_size || metadata.bytes || 0) || 0,
                         kind: payload?.kind || (/artifact|canvas/i.test(signal) ? 'artifact' : ''),
                         blob: payload?.blob || null,
                         image: /image/i.test(signal) || String(item.mime_type || '').startsWith('image/'),
@@ -9386,8 +9440,10 @@
             const visited = new WeakSet();
             const walk = (value, keyPath = '', depth = 0) => {
                 if (value == null || depth > 11 || visitedCount > 5200) return;
+                // references 中的文件由上面的显式集合处理。跳过整棵引用树，
+                // 防止 items.resources、icon.urls、站外 /documents/ 等再次入队。
+                if (/(?:^|\.)(?:dil_v2_reasoning|safe_?urls?|citations?|content_?references?|search_?result_?groups?|search_?results?|web_?search(?:_?source)?|web_?sources?|web_?pages?|source_?attributions?)(?:\.|$)/i.test(keyPath)) return;
                 if (typeof value === 'string') {
-                    if (/(?:citations?|content[_ -]?references?|search[_ -]?results?|web[_ -]?(?:sources?|pages?)|source[_ -]?attributions?)/i.test(keyPath)) return;
                     addStringReferences(value, keyPath);
                     return;
                 }
@@ -9403,19 +9459,19 @@
                 const filename = value.file_name || value.filename || value.name || value.title || '';
                 const mimeType = value.mime_type || value.media_type || (typeof value.content_type === 'string' && value.content_type.includes('/') ? value.content_type : '') || '';
                 const originalFileId = value.original_file_id || value.originalFileId || value.source_file_id || value.sourceFileId || value.upload_id || value.uploadId || '';
-                const referenceOnlySubtree = /(?:citations?|content[_ -]?references?|search[_ -]?results?|web[_ -]?(?:sources?|pages?)|source[_ -]?attributions?)/i.test(keyPath);
+                if (/^(?:web_search(?:_source)?|grouped_webpages|sources_footnote|search_result)$/i.test(value.type || '')) return;
                 const concreteFileMetadata = Boolean(
                     filename || mimeType || value.size || value.byte_size || value.bytes || value.content_length ||
                     value.download_url || value.downloadUrl || value.signed_url || value.signedUrl || value.original_url ||
                     value.originalUrl || value.file_url || value.fileUrl || value.sandbox_path || value.asset_pointer
                 );
-                const genericValueFileId = (!referenceOnlySubtree && /(?:^|[.\s_-])(?:attachments?|files?|generated[_ -]?files?|assets?)(?:$|[.\s_-])/i.test(signal) &&
+                const genericValueFileId = (/(?:^|[.\s_-])(?:attachments?|files?|generated[_ -]?files?|assets?)(?:$|[.\s_-])/i.test(signal) &&
                     concreteFileMetadata) ? value.id : '';
                 const fileIds = [originalFileId, value.file_id, value.fileId, value.asset_pointer, genericValueFileId].filter(Boolean);
                 const fileId = fileIds[0] || '';
                 const explicitArtifactId = value.artifact_id || value.artifactId || value.canvas_id || value.canvasId ||
                     value.canmore_id || value.textdoc_id || value.document_id || '';
-                const genericValueArtifactId = (!referenceOnlySubtree && /(?:artifact|canvas|canmore|textdoc|writing[_ -]?block)/i.test(signal) &&
+                const genericValueArtifactId = (/(?:artifact|canvas|canmore|textdoc|writing[_ -]?block)/i.test(signal) &&
                     (concreteFileMetadata || this.inferArtifactPayload(value, signal, filename || `artifact-${sequence + 1}`))) ? value.id : '';
                 const artifactId = explicitArtifactId || genericValueArtifactId || '';
                 const originalUrls = [value.download_url, value.downloadUrl, value.signed_url, value.signedUrl,
@@ -9430,9 +9486,6 @@
                 const imageTitle = generatedImage
                     ? this.getGeneratedImageTitleFromPart(value, message, logicalIndex, apiPromptText)
                     : '';
-                const internalOrDownloadUrl = /^(?:sandbox|file-service|sediment|artifact|canvas|canmore|textdoc|document):/i.test(String(url || '')) ||
-                    /(?:\/backend-api\/(?:files?|file|artifacts?|canvas|canmore|textdocs?|documents?)\/|\/download(?:[/?#]|$))/i.test(String(url || ''));
-                if (referenceOnlySubtree && !fileId && !artifactId && !payload && !internalOrDownloadUrl) return;
                 if (fileId || artifactId || url || payload) {
                     add({
                         fileId,
@@ -9462,6 +9515,11 @@
                 }
                 const consumedAssetKeys = /^(?:file_id|fileId|original_file_id|originalFileId|source_file_id|sourceFileId|upload_id|uploadId|asset_pointer|artifact_id|artifactId|canvas_id|canvasId|canmore_id|textdoc_id|document_id|download_url|downloadUrl|signed_download_url|signedDownloadUrl|signed_url|signedUrl|original_url|originalUrl|file_url|fileUrl|content_url|contentUrl|preview_url|previewUrl|thumbnail_url|thumbnailUrl|sandbox_path|path|url|href|src|file_name|filename|original_filename|originalFilename|name|title|mime_type|mimeType|media_type|content_type|size|byte_size|bytes|content_length|contentLength)$/;
                 for (const [key, child] of Object.entries(value)) {
+                    // 正文字符串已单独处理，避免重复扫描整个 Markdown。
+                    if (value === message.content && key === 'parts' && Array.isArray(child)) {
+                        for (const part of child) if (part && typeof part === 'object') walk(part, `${keyPath}.parts`, depth + 1);
+                        continue;
+                    }
                     if (typeof child === 'string') {
                         if (!consumedAssetKeys.test(key)) {
                             addStringReferences(child, `${keyPath}.${key}`, { filename, label: value.title || value.name || '', mimeType });
@@ -9509,7 +9567,13 @@
                 const assets = this.collectApiAssetsFromMessage(message, logicalIndex, apiPromptText);
                 if (!assets.length) continue;
                 if (!map.has(logicalIndex)) map.set(logicalIndex, []);
-                map.get(logicalIndex).push(...assets);
+                // URL/内联资源的序号从每条消息重新开始。不同消息不能共用同一个占位符。
+                const existing = map.get(logicalIndex);
+                const offset = existing.length;
+                for (const asset of assets) {
+                    if (offset && !asset.fileId && !asset.artifactId) asset.id += `-m${offset}`;
+                    existing.push(asset);
+                }
             }
             return map;
         }
@@ -11332,6 +11396,8 @@
             existing.fileIdCandidates = [...new Set([...(existing.fileIdCandidates || []), ...(incoming.fileIdCandidates || []), incoming.fileId || ''].filter(Boolean))];
             if (!existing.originalFileId && incoming.originalFileId) existing.originalFileId = incoming.originalFileId;
             if (!existing.artifactId && incoming.artifactId) existing.artifactId = incoming.artifactId;
+            if (!existing.libraryFileId && incoming.libraryFileId) existing.libraryFileId = incoming.libraryFileId;
+            if (existing.presentation === 'external-link' && incoming.presentation !== 'external-link') existing.presentation = '';
             if (!existing.sourceUrl && incoming.sourceUrl) existing.sourceUrl = incoming.sourceUrl;
             if (!(existing.blob instanceof Blob) && incoming.blob instanceof Blob) {
                 existing.blob = incoming.blob;
@@ -11493,7 +11559,7 @@
             const candidates = [];
             const filenameKeys = ['file_name', 'filename', 'original_filename', 'originalFilename', 'name', 'title'];
             const mimeKeys = ['mime_type', 'mimeType', 'media_type', 'content_type'];
-            const sizeKeys = ['size', 'bytes', 'byte_size', 'content_length', 'contentLength'];
+            const sizeKeys = ['file_size_bytes', 'size', 'bytes', 'byte_size', 'content_length', 'contentLength'];
             const keyScores = new Map([
                 ['download_url', 120], ['downloadUrl', 120], ['signed_download_url', 118], ['signedDownloadUrl', 118],
                 ['signed_url', 115], ['signedUrl', 115], ['original_url', 112], ['originalUrl', 112],
@@ -12565,22 +12631,11 @@
             for (const anchor of root.querySelectorAll('a[href]')) {
                 const url = this.normalizeAssetCandidateUrl(anchor.getAttribute('href') || anchor.href);
                 if (!url || !this.isLikelyDownloadAssetLink(anchor, url)) continue;
-                const anchorSignal = [
-                    anchor.getAttribute('download'), anchor.getAttribute('aria-label'), anchor.getAttribute('title'),
-                    anchor.getAttribute('data-testid'), anchor.className, anchor.textContent, anchor.getAttribute('href'),
-                ].filter(Boolean).join(' ');
-                const explicitAttachmentLink = anchor.hasAttribute('download') ||
-                    /^(?:sandbox|blob|data|file-service|sediment|artifact|canvas|canmore|textdoc|document):/i.test(url) ||
-                    /(?:下载|附件|生成的?文件|download|attachment|generated[-_ ]?file)/i.test(anchorSignal) ||
-                    /(?:\/backend-api\/(?:files?|file|artifacts?|canvas|canmore|textdocs?|documents?)\/|oaiusercontent|oaistatic|\/download(?:[/?#]|$)|[?&](?:download|response-content-disposition)=)/i.test(url);
-                let ordinaryExternalReference = false;
-                try {
-                    const parsed = new URL(url, location.href);
-                    ordinaryExternalReference = /^https?:$/.test(parsed.protocol) && parsed.origin !== location.origin && !explicitAttachmentLink;
-                } catch { }
                 const citationContainer = anchor.closest('[data-testid*="citation" i],[data-testid*="source" i],[class*="citation" i],[class*="source" i],[aria-label*="来源" i],[aria-label*="citation" i]');
-                if (ordinaryExternalReference || citationContainer) continue;
+                const externalLink = this.isExternalArchiveUrl(url);
+                if (citationContainer || (externalLink && !anchor.hasAttribute('download') && !this.isLinkedArchiveFile(url))) continue;
                 addCandidate(anchor, {
+                    presentation: externalLink ? 'external-link' : '',
                     kind: /\.html?(?:$|[?#])/i.test(url) || /artifact|canvas/i.test(this.getInteractiveControlSignal(anchor)) ? 'artifact-html' : 'file',
                     url, alternateUrls: this.getElementUrlAlternates(anchor, url),
                     fileId: this.extractFileIdFromValue(url), artifactId: this.extractArtifactIdFromValue(url),
@@ -13526,6 +13581,7 @@
             for (const artifactId of [asset.artifactId].filter(Boolean)) {
                 this.registerArchivePathAlias(map, `artifact:${artifactId}`, path, true);
             }
+            if (asset.libraryFileId) this.registerArchivePathAlias(map, `library:${asset.libraryFileId}`, path, true);
             for (const filename of [
                 asset.resolvedFilename,
                 asset.originalFilename,
@@ -13551,6 +13607,10 @@
                 const path = direct && referencePathMap.get(direct);
                 if (path) return path;
             }
+            // 外链和 Library 链接必须精准匹配，绝不能按相同路径或文件名借用其他附件。
+            if (this.isExternalArchiveUrl(raw)) return '';
+            const libraryId = this.getLibraryLinkId(raw);
+            if (libraryId) return referencePathMap.get(`library:${libraryId}`) || referencePathMap.get(`file:${libraryId}`) || '';
             const keys = this.getArchiveReferenceKeys(raw, logicalIndex);
             const fileId = this.extractFileIdFromValue(raw);
             const artifactId = this.extractArtifactIdFromValue(raw);
@@ -13587,6 +13647,7 @@
                 const path = this.resolveArchiveReferencePath(value, logicalIndex, referencePathMap);
                 if (path) return path;
             }
+            if (this.isExternalArchiveUrl(asset.sourceUrl)) return '';
             for (const filename of [asset.resolvedFilename, asset.originalFilename, asset.filenameHint, asset.label]) {
                 const normalized = this.sanitizeAssetFilename(filename || '', '').normalize('NFKC').toLowerCase();
                 if (!normalized) continue;
@@ -13607,6 +13668,7 @@
                 for (const logicalIndex of indices) {
                     const archive = this.conversationArchive.get(logicalIndex);
                     for (const asset of archive?.assets || []) {
+                        if (!this.isArchiveAssetReferenceCandidate(asset)) continue;
                         if (assetPathMap.has(asset.id)) continue;
                         const path = this.resolveArchiveAssetPath(asset, logicalIndex, referencePathMap);
                         if (!path) continue;
@@ -13681,7 +13743,7 @@
             for (const group of groups) {
                 const asset = group.asset;
                 if (role && !group.refs.some((ref) => (ref.asset.role === 'user' ? 'user' : 'assistant') === role)) continue;
-                if (body && group.refs.some((ref) => body.includes(`cgpt-asset://${ref.asset.id}`))) continue;
+                if (body && group.refs.some((ref) => body.includes(`cgpt-asset://${ref.asset.id})`))) continue;
                 const localPath = group.refs.map((ref) => assetPathMap.get(ref.asset.id) || this.resolveArchiveAssetPath(ref.asset, logicalIndex, referencePathMap)).find(Boolean) || '';
                 const fallbackAsset = group.refs.map((ref) => ref.asset).find((candidate) => this.getPortableAssetFallbackReference(candidate)) || asset;
                 const reference = localPath ? this.toArchiveLocalReference(localPath) : this.getPortableAssetFallbackReference(fallbackAsset);
@@ -13948,7 +14010,9 @@
                     : `<p>${this.escapeHtml(fallbackQuestion)}</p>`;
                 const assistantHtml = archive?.assistantHtml
                     ? this.rewriteArchiveHtmlFragment(archive.assistantHtml, archive, assetPathMap, urlPathMap)
-                    : `<pre class="api-markdown">${this.escapeHtml(archive?.assistantMarkdown || this.conversationArchiveFailures.get(logicalIndex) || '未能加载回答内容')}</pre>`;
+                    : `<pre class="api-markdown">${this.escapeHtml(archive?.assistantMarkdown
+                        ? this.replaceArchiveAssetTokens(archive.assistantMarkdown, archive, assetPathMap, urlPathMap)
+                        : this.conversationArchiveFailures.get(logicalIndex) || '未能加载回答内容')}</pre>`;
                 const assetHtml = archive ? this.buildArchiveAssetHtml(archive, assetPathMap, urlPathMap) : '';
                 const sentAt = this.formatMessageCreatedAt(archive?.userCreatedAt);
                 const timeHtml = sentAt ? `<p class="message-time">发送时间：<time datetime="${this.escapeHtml(this.normalizeMessageCreatedAt(archive.userCreatedAt))}">${this.escapeHtml(sentAt)}</time></p>` : '';
@@ -14462,7 +14526,7 @@
                     url,
                     responseType: this.config.conversationExportGmPreferBlobResponse === false ? 'arraybuffer' : 'blob',
                     timeout: hardTimeoutMs,
-                    anonymous: false,
+                    anonymous: this.isExternalArchiveUrl(url),
                     headers: { Accept: '*/*' },
                     onreadystatechange: (response) => {
                         if (Number(response?.readyState) >= 2) markConnected();
@@ -15469,6 +15533,7 @@
 
         isArchiveAssetReferenceCandidate(asset) {
             if (!asset) return false;
+            if (asset.presentation === 'external-link' && !this.exportLinkedFiles) return false;
             const decorative = asset.presentation === 'inline-icon' || asset.kind === 'inline-icon';
             if (decorative && this.config.conversationExportIncludeDecorativeIcons !== true) return false;
             const source = this.normalizeAssetCandidateUrl(asset.sourceUrl || '');
@@ -15717,7 +15782,7 @@
                 let key = baseKey;
                 let suffix = 2;
                 while (uniqueJobs.has(key) && !this.canAssetsShareFetchedBinary(uniqueJobs.get(key).asset, aggregateAsset)) {
-                    key = `${baseKey}|isolated:${aggregateAsset.id || suffix}`;
+                    key = `${baseKey}|isolated:${aggregateAsset.id || 'asset'}:${suffix}`;
                     suffix += 1;
                 }
                 if (!uniqueJobs.has(key)) uniqueJobs.set(key, { ...entry, asset: aggregateAsset, key, refs: [] });
@@ -15956,6 +16021,7 @@
                         markdown: this.exportIncludeMarkdown,
                         html: this.exportIncludeHtml,
                         assets: this.exportIncludeAssets,
+                        linkedFiles: this.exportIncludeAssets && this.exportLinkedFiles,
                     },
                     assets: assetPlan.manifest,
                 };

@@ -1,0 +1,115 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Research conversation export regression</title>
+<script>
+window.__CGPT_TOC_TEST_MODE__ = true;
+window.unsafeWindow = window;
+window.GM_addStyle = () => {};
+window.fetch = async () => { throw Error('Network disabled'); };
+</script>
+<script src="../fluent-chatgpt.user.js"></script>
+<body><main></main><pre id="result">pending</pre>
+<script>
+document.addEventListener('DOMContentLoaded', async () => {
+  const c = window.__cgptAnswerTocController;
+  const checks = [];
+  const check = (name, pass, details) => checks.push({ name, pass: !!pass, details });
+  const equal = (name, actual, expected) => check(name, JSON.stringify(actual) === JSON.stringify(expected), actual);
+  const message = (id, role, text, metadata = {}, channel = null) => ({
+    id, author: { role }, channel, content: { content_type: 'text', parts: [text] }, metadata,
+  });
+  const branch = messages => ({
+    current_node: messages.at(-1).id,
+    mapping: Object.fromEntries(messages.map((m, i) => [m.id, { parent: messages[i-1]?.id, message: m }])),
+  });
+  const source = 'https://source.invalid/documents/report.pdf';
+  const csv = 'https://data.invalid/prices.csv';
+  const page = 'https://app.invalid/pc/download';
+  const resources = Array.from({ length: 400 }, (_, n) => ({
+    type: 'web_search_source', url: 'https://site.invalid/documents/' + n + (n % 2 ? '.pdf' : '.html'),
+    title: 'Search source ' + n, icon: { urls: ['https://site.invalid/thumbnail.png'] },
+  }));
+  const search = {
+    dil_v2_reasoning: { appData: { items: [{ type: 'web_search', url: page, resources }], icon: {urls: [source]} } },
+    search_result_groups: [{ entries: resources }], safe_urls: [source, csv],
+  };
+  const file = (name, n) => ({ type: 'file', id: 'file_test_' + n, name, matched_text: name,
+    library_file_id: 'libfile_test_' + n, source: 'my_files', library_artifact_type: 'other' });
+  const library = n => 'https://chatgpt.com/library?file_id=libfile_test_' + n + '&account_id=fixture';
+  const files = [file('one.py', 1), file('archive.zip', 2), file('report.html', 3), file('archive.zip', 4)];
+  const makeAnswer = (id, file, url) => message(id, 'assistant', '**[' + file.name + '](' + url + ')**', {
+    content_references: [file, { type: 'grouped_webpages', items: resources }],
+  }, 'final');
+  const user = message('u', 'user', 'Find sources');
+  const thought = { ...message('thought', 'assistant', '', search), content: { content_type: 'thoughts' } };
+  const a1 = makeAnswer('a1', files[0], 'sandbox:/workspace/scratch/output/one.py');
+  const a2 = makeAnswer('a2', files[1], 'sandbox:/mnt/data/archive.zip');
+  const a3 = makeAnswer('a3', files[2], library(3));
+  const a4 = makeAnswer('a4', files[3], library(4));
+  const publicBody = '[Sources](' + source + ') [data](' + csv + ') [site](' + page + ')';
+  a4.content.parts[0] += '\n\n' + publicBody;
+  const snapshot = branch([user, thought, a1, message('u2','user','2'), a2,
+    message('u3','user','3'), a3, message('u4','user','4'), a4]);
+  try {
+    clearInterval(c.healthTimer); clearInterval(c.routeWatchTimer); c.cancelBottomPin();
+    c.mainObserver?.disconnect(); c.pageObserver?.disconnect();
+    c.scheduleConversationRebuild = c.scheduleGeneratedImageRefresh = () => {};
+    c.config = { ...c.config, conversationLoadStepDelayMs: 0 };
+    c.getConversationApiSnapshot = async () => snapshot;
+    c.getCurrentConversationId = () => 'research';
+    c.currentRouteKey = c.getConversationRouteKey();
+    equal('reasoning never schedules search result or icon downloads', c.collectApiAssetsFromMessage(thought, 0).length, 0);
+    equal('same search metadata on final text is excluded', c.collectApiAssetsFromMessage(message('x','assistant','body',search,'final'), 0).length, 0);
+    equal('external documents paths cannot become artifact IDs', c.extractArtifactIdFromValue(source), '');
+    equal('external file-like slugs cannot become internal IDs', c.extractFileIdFromValue('https://site.invalid/files/file_example/download'), '');
+    equal('internal artifact endpoint is still recognized', c.extractArtifactIdFromValue('/backend-api/artifacts/artifact_real/download'), 'artifact_real');
+    equal('download metadata reads the modern size field', c.extractDownloadMetadataFromJson({ download_url: '/binary', file_size_bytes: 1234 }).size, 1234);
+    const { indices } = await c.loadConversationIndices([0], { includeAll: true, restore: false });
+    const jobs = () => c.getCanonicalArchiveAssetGroupsForIndices(indices).map(group => group.asset);
+    equal('default jobs are just file references, even for same filenames', jobs().map(a => a.fileId), files.map(f => f.id));
+    check('library and account references never become network endpoints', jobs().every(a => !a.sourceUrl.includes('library') && a.fileIdCandidates.length === 1));
+    const calls = [];
+    c.fetchArchiveAsset = async asset => {
+      calls.push(asset.fileId || asset.sourceUrl);
+      return { blob: new Blob(['file']), resolvedFilename: asset.originalFilename || asset.filenameHint };
+    };
+    const plan = await c.prepareZipAssets(indices, true);
+    equal('one download per real file', calls, files.map(f => f.id));
+    const opts = { assetPathMap: plan.tokenPathMap, urlPathMap: plan.urlPathMap };
+    const md = c.buildConversationMarkdown(indices, opts);
+    const html = c.buildConversationHtml(indices, opts);
+    check('all four inline links resolve once each, without appendix duplicates',
+      plan.files.every(f => md.split('](./' + f.path + ')').length === 2) && !md.includes('#### 图片、附件'));
+    check('Library and both sandbox variants become local references in both formats',
+      [md,html].every(body => !/sandbox:|libfile_|#asset-not-available|cgpt-asset:/.test(body)));
+    check('public links retained verbatim without downloads', md.includes(publicBody));
+    check('filename coincidence cannot rewrite third-party URLs',
+      !c.resolveArchiveReferencePath('https://other.invalid/archive.zip', 1, plan.urlPathMap));
+    equal('Library ID works independently of account and parameter order',
+      c.resolveArchiveReferencePath('/library?account_id=other&file_id=libfile_test_4',3,plan.urlPathMap), plan.files[3].path);
+    c.exportLinkedFilesInput.click();
+    equal('external file opt-in is limited to explicit file links', jobs().filter(a => !a.fileId).map(a => a.sourceUrl), [source,csv]);
+    c.exportIncludeAssetsInput.click();
+    check('linked file option follows attachment switch', c.exportLinkedFilesInput.disabled);
+    c.exportIncludeAssetsInput.click();
+    c.exportLinkedFilesInput.click();
+    const image = message('img','assistant','![Diagram](https://example.invalid/diagram.png)');
+    const imgAssets = c.collectApiAssetsFromMessage(image, 0);
+    check('inline images are still included by default', imgAssets.length === 1 && c.isArchiveAssetFetchableCandidate(imgAssets[0]));
+    const two = c.buildConversationApiAssetMap(branch([user,image,message('img2','assistant','![Second](https://example.invalid/two.png)')])).get(0);
+    equal('link IDs cannot collide across messages in one turn', new Set(two.map(a=>a.id)).size, 2);
+    const sameName = c.collectApiAssetsFromMessage(message('other','assistant','[zip](https://another.invalid/archive.zip)'),1)[0];
+    equal('failed external download cannot borrow a successful file by basename', c.resolveArchiveAssetPath(sameName,1,plan.urlPathMap), '');
+    c.fetchArchiveAsset = async asset => {
+      if (asset.fileId === files[3].id) throw Error('HTTP 410');
+      return { blob: new Blob(['ok']), resolvedFilename: asset.originalFilename };
+    };
+    const partial = await c.prepareZipAssets(indices,true);
+    equal('same-name failure remains in manifest', partial.manifest.filter(f=>!f.included).map(f=>f.fileId), [files[3].id]);
+    const partialBody = c.buildConversationMarkdown([3], {assetPathMap:partial.tokenPathMap,urlPathMap:partial.urlPathMap});
+    check('unavailable Library item keeps its original online link without borrowing another ZIP',
+      partialBody.includes(library(4)) && !partialBody.includes('assets/q002'));
+  } catch (error) { check('unexpected exception', false, error.stack || String(error)); }
+  document.getElementById('result').textContent = JSON.stringify({ checks }, null, 2);
+  document.documentElement.dataset.testCount = checks.length;
+  document.documentElement.dataset.testsPassed = checks.every(c => c.pass);
+});
+</script></body></html>
